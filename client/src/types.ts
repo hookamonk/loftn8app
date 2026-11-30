@@ -6,6 +6,8 @@ export type MenuItem = {
   descriptionCs?: string | null;
   priceCzk: number;
   imageUrl?: string | null;
+  /** Staff menu: the station that makes it when not its category's (a dessert the bar serves). */
+  station?: MenuSection | null;
 };
 
 export type MenuSection = "DISHES" | "DRINKS" | "HOOKAH";

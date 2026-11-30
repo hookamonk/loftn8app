@@ -25,6 +25,8 @@ type MenuPayload = {
       descriptionCs: string | null;
       priceCzk: number;
       imageUrl: string | null;
+      /** Staff menu only: the station that makes it when not its category's. */
+      station?: string | null;
     }>;
   }>;
 };
@@ -143,6 +145,7 @@ async function menuFor(venue: { id: number; slug: string }, audience: MenuAudien
         descriptionCs: (i as any).descriptionCs ?? null,
         priceCzk: i.priceCzk,
         imageUrl: sanitizeImageUrl((i as any).imageUrl),
+        ...(audience === "staff" ? { station: i.station ?? null } : {}),
       })),
     })),
   };

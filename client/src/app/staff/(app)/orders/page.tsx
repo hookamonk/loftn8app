@@ -6,6 +6,7 @@ import {
   dismissOrderRequest,
   listOrderRequests,
   listTickets,
+  markTicketItemReady,
   moveTicket,
   type StaffOrderRequest,
   type StationTicket,
@@ -30,6 +31,9 @@ import { EtaSheet, type EtaTarget } from "@/components/staff/EtaSheet";
  *   Официант    К выдаче («Выдано») → Заявки гостей → Готовится (только статус)
  *   Кальянщик   Новые («Принять») → К выдаче («Выдано») → Готовится («Готово»)
  *   Менеджер    Заявки → Не приняты → Готовится → К выдаче → Выданы; ✕ = отмена
+ *
+ * «По готовности» (kitchen): what is ready shows under «К выдаче» on its own
+ * card («Выдано» carries out just that), the rest stays under «Готовится».
  */
 
 const ACTION_LABEL: Record<TicketAction, string> = {
@@ -38,15 +42,31 @@ const ACTION_LABEL: Record<TicketAction, string> = {
   served: "Выдано",
 };
 
-function nextAction(role: StaffRole | undefined, ticket: StationTicket): TicketAction | null {
+function nextAction(role: StaffRole | undefined, ticket: StationTicket, block: string): TicketAction | null {
+  // «К выдаче»: carry out (a «по готовности» ticket: what is ready now).
+  if (block === "ready") return canDeliver(role, ticket.station) ? "served" : null;
   if (ticket.status === "NEW") return canPrepare(role, ticket.station) ? "accept" : null;
   if (ticket.status === "ACCEPTED") return canPrepare(role, ticket.station) ? "ready" : null;
   if (ticket.status === "READY") return canDeliver(role, ticket.station) ? "served" : null;
   return null;
 }
 
+/** Something to carry out: the whole ticket, or the ready dishes of a «по готовности» one. */
+function carryable(ticket: StationTicket) {
+  if (ticket.status === "READY") return true;
+  return !!ticket.byReadiness && ticket.status === "ACCEPTED" && ticket.items.some((item) => item.readyAt && !item.servedAt);
+}
+
+/** When it became ready to carry out (a «по готовности» ticket: its latest dish). */
+function readySince(ticket: StationTicket) {
+  const latest = ticket.items.reduce((max, item) => Math.max(max, item.readyAt ? new Date(item.readyAt).getTime() : 0), 0);
+  return latest || new Date(ticket.readyAt ?? ticket.createdAt).getTime();
+}
+
 const byTime = (field: "createdAt" | "readyAt") => (a: StationTicket, b: StationTicket) =>
-  new Date(a[field] ?? a.createdAt).getTime() - new Date(b[field] ?? b.createdAt).getTime();
+  field === "readyAt"
+    ? readySince(a) - readySince(b)
+    : new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
 
 type Block = { kind: "tickets"; key: string; title: string; tickets: StationTicket[] } | { kind: "requests" };
 
@@ -54,7 +74,7 @@ function layoutFor(role: StaffRole | undefined, tickets: StationTicket[]): Block
   const of = (status: StationTicket["status"]) => tickets.filter((ticket) => ticket.status === status);
   const fresh = of("NEW").sort(byTime("createdAt"));
   const cooking = of("ACCEPTED").sort(byTime("createdAt"));
-  const ready = of("READY").sort(byTime("readyAt"));
+  const ready = tickets.filter(carryable).sort(byTime("readyAt"));
 
   if (role === "WAITER") {
     return [
@@ -107,6 +127,7 @@ export default function StaffOrdersPage() {
   const [composer, setComposer] = useState<ComposerTarget | null>(null);
   const [cancelTarget, setCancelTarget] = useState<CancelTarget | null>(null);
   const [etaTarget, setEtaTarget] = useState<EtaTarget | null>(null);
+  const [itemBusyId, setItemBusyId] = useState<string | null>(null);
 
   // Live clock so the waiting times tick between polls.
   const [now, setNow] = useState(() => Date.now());
@@ -175,6 +196,16 @@ export default function StaffOrdersPage() {
     await load();
   };
 
+  // Manager, «по готовности»: one dish is ready.
+  const readyItem = async (ticket: StationTicket, itemId: string) => {
+    setItemBusyId(itemId);
+    const result = await markTicketItemReady(ticket.id, itemId);
+    setItemBusyId(null);
+    if (!result.ok) push({ kind: "error", title: "Ошибка", message: result.error });
+    else emitStaffLiveSync("ticket-item-ready");
+    await load();
+  };
+
   const accept = async (request: StaffOrderRequest) => {
     setBusyId(request.id);
     const result = await connectOrderRequest(request.id);
@@ -209,19 +240,27 @@ export default function StaffOrdersPage() {
     (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
   );
 
-  const ticketCard = (ticket: StationTicket) => {
-    const action = nextAction(role, ticket);
+  const ticketCard = (ticket: StationTicket, block = "") => {
+    const action = nextAction(role, ticket, block);
+    const deliverOnly = block === "ready" && !!ticket.byReadiness;
     return (
       <TicketCard
-        key={ticket.id}
+        key={`${block}:${ticket.id}`}
         ticket={ticket}
         now={now}
         showStation={role !== "HOOKAH"}
         showStatus={!action}
+        deliverOnly={deliverOnly}
+        onItemReady={
+          ticket.byReadiness && block !== "ready" && canPrepare(role, ticket.station)
+            ? (line) => void readyItem(ticket, line.id)
+            : undefined
+        }
+        itemBusyId={itemBusyId}
         action={
           action
             ? {
-                label: ACTION_LABEL[action],
+                label: action === "ready" && ticket.byReadiness ? "Всё готово" : ACTION_LABEL[action],
                 tone: action === "accept" ? "primary" : "accent",
                 busy: busyId === ticket.id,
                 onClick: () => void run(ticket, action),
@@ -243,7 +282,8 @@ export default function StaffOrdersPage() {
         // Whoever prepares it (manager, hookah master for hookahs) may set the
         // ready time; the waiter only sees it.
         onEta={
-          canPrepare(role, ticket.station)
+          // Not on a «К выдаче» card: that part is already done.
+          block !== "ready" && canPrepare(role, ticket.station)
             ? () =>
                 setEtaTarget({ ticketId: ticket.id, tableCode: ticket.table.code, current: ticket.etaMinutes ?? null })
             : undefined
@@ -352,7 +392,7 @@ export default function StaffOrdersPage() {
             <div className={sectionTitle}>
               {block.title} · {block.tickets.length}
             </div>
-            {block.tickets.map(ticketCard)}
+            {block.tickets.map((ticket) => ticketCard(ticket, block.key))}
           </section>
         );
       })}
@@ -371,7 +411,7 @@ export default function StaffOrdersPage() {
           </button>
           {showServed && served
             ? served.length
-              ? served.map(ticketCard)
+              ? served.map((ticket) => ticketCard(ticket, "served"))
               : <div className="px-1 text-sm text-white/50">Пока ничего не выдано.</div>
             : null}
         </section>

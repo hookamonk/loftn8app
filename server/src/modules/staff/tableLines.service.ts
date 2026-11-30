@@ -6,7 +6,7 @@ import { emitGuestEvent } from "../guest/guestEvents";
 import { canCancelItems } from "./roles";
 import { emitStaffEvent } from "./staffEvents";
 import { upsertOpenTableOrder } from "./openOrder";
-import { announceOrderStatus, cancelOrderLine, refreshOrderStatus } from "./tickets.service";
+import { announceOrderStatus, cancelOrderLine, refreshOrderStatus, settleReadinessTicket } from "./tickets.service";
 import { toPublicTable } from "./tableView";
 
 /**
@@ -38,6 +38,8 @@ async function loadLines(ctx: Ctx, tableId: number, lines: TableLine[], verb: st
       priceCzk: true,
       menuItemId: true,
       ticketId: true,
+      readyAt: true,
+      servedAt: true,
       menuItem: { select: { name: true } },
       order: {
         select: { id: true, tableId: true, status: true, table: { select: { venueId: true } }, session: { select: { shiftId: true } } },
@@ -196,6 +198,7 @@ export async function moveTableLines(ctx: Ctx, fromTableId: number, toTableId: n
             reminderCount: source.reminderCount,
             etaAt: source.etaAt,
             etaMinutes: source.etaMinutes,
+            byReadiness: source.byReadiness,
           },
           select: { id: true },
         });
@@ -217,9 +220,17 @@ export async function moveTableLines(ctx: Ctx, fromTableId: number, toTableId: n
             qty,
             comment: item.comment,
             priceCzk: item.priceCzk,
+            // «По готовности»: the dish keeps its ready / carried-out marks.
+            readyAt: item.readyAt,
+            servedAt: item.servedAt,
           },
         });
       }
+    }
+
+    // A «по готовности» ticket may now be all ready (or all carried out) on either table.
+    for (const ticketId of new Set([...touchedTickets, ...newTicketFor.values()])) {
+      await settleReadinessTicket(tx, ticketId, ctx.staffId);
     }
 
     const changes = [];

@@ -233,6 +233,9 @@ model OrderItem {
   // Station ticket the line was sent on. Null only for lines created before
   // station tickets existed.
   ticketId   String?
+  // «По готовности» tickets only: when this dish was ready / carried out.
+  readyAt    DateTime?
+  servedAt   DateTime?
   menuItem   MenuItem @relation(fields: [menuItemId], references: [id])
   order      Order    @relation(fields: [orderId], references: [id])
   ticket     StationTicket? @relation(fields: [ticketId], references: [id])
@@ -272,6 +275,9 @@ model StationTicket {
   // a normal flow — then no countdown is shown anywhere.
   etaAt          DateTime?
   etaMinutes     Int?
+  // «По готовности»: each dish is marked ready and carried out on its own
+  // (the waiter chose it when sending). Off: the whole ticket at once.
+  byReadiness    Boolean      @default(false)
   updatedAt      DateTime     @updatedAt
 
   venue          Venue        @relation(fields: [venueId], references: [id])
@@ -320,6 +326,21 @@ model OrderItemCancellation {
   @@index([ticketId])
   @@index([orderId])
   @@index([venueId, createdAt])
+}
+
+// «Позвать официанта» from a station tablet (kitchen / bar): every waiter and
+// the manager hear it; the one who goes taps «Иду» and the station sees it.
+model StationCall {
+  id          String      @id @default(cuid())
+  venueId     Int
+  shiftId     String
+  station     MenuSection
+  createdById String
+  createdAt   DateTime    @default(now())
+  ackedById   String?
+  ackedAt     DateTime?
+
+  @@index([venueId, shiftId, ackedAt])
 }
 
 model StaffCall {

@@ -1,7 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { listCalls, updateCallStatus, type StaffCall } from "@/lib/staffApi";
+import {
+  ackStationCall,
+  listCalls,
+  listStationCalls,
+  updateCallStatus,
+  type StaffCall,
+  type StationCallRow,
+} from "@/lib/staffApi";
 import { usePolling } from "@/lib/usePolling";
 import { useToast } from "@/providers/toast";
 import { useScreenRefresh } from "@/lib/staffScreenRefresh";
@@ -11,6 +18,7 @@ import { WaitBadge, TONE_BORDER, waitInfo, queueCardBase } from "@/lib/staffQueu
 /**
  * Service calls only — hookah, free-text messages and "bring me the bill".
  * A guest asking to ORDER is not a call: it lands in the Orders tab instead.
+ * On top: «Кухня / Бар зовёт официанта» — «Иду» tells the station someone is coming.
  *
  * One list, one button: tap «Принять» and the card is gone.
  */
@@ -38,6 +46,7 @@ export default function StaffCallsPage() {
   const { push } = useToast();
 
   const [calls, setCalls] = useState<StaffCall[]>([]);
+  const [stationCalls, setStationCalls] = useState<StationCallRow[]>([]);
   const [err, setErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -57,11 +66,14 @@ export default function StaffCallsPage() {
     if (!silent) setLoading(true);
 
     const seq = ++loadSeqRef.current;
-    const result = await listCalls("NEW", opts?.fresh ? { fresh: true } : undefined);
+    const fetchOpts = opts?.fresh ? { fresh: true } : undefined;
+    const [result, fromStations] = await Promise.all([listCalls("NEW", fetchOpts), listStationCalls(fetchOpts)]);
 
     if (!silent) setLoading(false);
     if (seq < appliedSeqRef.current) return;
     appliedSeqRef.current = seq;
+
+    if (fromStations.ok) setStationCalls(fromStations.data.calls);
 
     if (!result.ok) {
       setErr(result.error);
@@ -92,6 +104,17 @@ export default function StaffCallsPage() {
     [calls]
   );
 
+  // «Иду» to the kitchen / bar: closed for everybody, the station sees it.
+  const going = async (call: StationCallRow) => {
+    setBusyId(call.lastId);
+    setStationCalls((current) => current.filter((c) => c.station !== call.station));
+    const result = await ackStationCall(call.station);
+    setBusyId(null);
+    if (!result.ok) push({ kind: "error", title: "Ошибка", message: result.error });
+    else emitStaffLiveSync("station-call-acked");
+    await load({ silent: true });
+  };
+
   const accept = async (call: StaffCall) => {
     setBusyId(call.id);
     // Optimistic: the card disappears immediately, the poll confirms it.
@@ -115,9 +138,9 @@ export default function StaffCallsPage() {
       <div className={card}>
         <div className="flex items-start justify-between gap-3">
           <div className="text-xl font-semibold text-white">Вызовы</div>
-          {calls.length > 0 ? (
+          {calls.length + stationCalls.length > 0 ? (
             <span className="shrink-0 rounded-full bg-white px-2.5 py-0.5 text-[11px] font-bold text-black">
-              {calls.length}
+              {calls.length + stationCalls.length}
             </span>
           ) : null}
         </div>
@@ -132,6 +155,23 @@ export default function StaffCallsPage() {
       {loading ? <div className="mt-4 text-sm text-white/60">Загрузка…</div> : null}
 
       <div className="mt-4 space-y-3">
+        {stationCalls.map((call) => (
+          <div key={call.station} className={`${queueCardBase} border-amber-400/60 bg-amber-400/[0.08]`}>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="text-lg font-semibold text-white">{call.who} зовёт официанта</div>
+              <WaitBadge createdAt={call.since} now={now} />
+              {call.count > 1 ? (
+                <span className="rounded-full bg-amber-400/25 px-2 py-0.5 text-[11px] font-semibold text-amber-100">
+                  ×{call.count}
+                </span>
+              ) : null}
+            </div>
+            <button className={`${btnPrimary} mt-3`} disabled={busyId === call.lastId} onClick={() => void going(call)}>
+              Иду
+            </button>
+          </div>
+        ))}
+
         {sorted.map((call) => (
           <div
             key={call.id}
@@ -173,7 +213,7 @@ export default function StaffCallsPage() {
           </div>
         ))}
 
-        {!loading && sorted.length === 0 ? (
+        {!loading && sorted.length === 0 && stationCalls.length === 0 ? (
           <div className={`${card} text-sm text-white/60`}>Новых вызовов нет.</div>
         ) : null}
       </div>

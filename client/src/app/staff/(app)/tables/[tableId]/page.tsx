@@ -146,22 +146,15 @@ export default function StaffTableDetailsPage() {
           <div className="min-w-0">
             <div className="text-[11px] tracking-[0.24em] text-white/45">СТОЛ</div>
             <div className="mt-1 text-2xl font-bold text-white">{data ? data.table.code : "—"}</div>
-            <div className="mt-1 text-sm text-white/55">
-              {data?.guests?.length
-                ? data.guests.join(", ")
-                : data?.session.user
-                ? data.session.user.name?.trim() || "Гость с аккаунтом"
-                : "Гость без аккаунта"}
-            </div>
-            {/* A regular who didn't scan: find their account and attach it. */}
-            {data?.capabilities.canSettle ? (
-              <button
-                type="button"
-                onClick={() => setGuestsOpen(true)}
-                className="mt-2 h-8 rounded-xl border border-white/15 bg-white/5 px-3 text-xs font-semibold text-white/80 active:bg-white/10"
-              >
-                {data.people.length ? `Гости · ${data.people.length}` : "+ Гость"}
-              </button>
+            {/* Waiters and managers see each guest with their cashback (below). */}
+            {!(data?.capabilities.canSettle && data.people.length) ? (
+              <div className="mt-1 text-sm text-white/55">
+                {data?.guests?.length
+                  ? data.guests.join(", ")
+                  : data?.session.user
+                  ? data.session.user.name?.trim() || "Гость с аккаунтом"
+                  : "Гость без аккаунта"}
+              </div>
             ) : null}
           </div>
 
@@ -172,6 +165,37 @@ export default function StaffTableDetailsPage() {
             Назад
           </Link>
         </div>
+
+        {/* Every guest with an account and the cashback on it: usable now, and
+            what they earned today (usable from tomorrow). */}
+        {data?.capabilities.canSettle && data.people.length ? (
+          <div className="mt-2 space-y-1">
+            {data.people.map((person) => (
+              <div key={person.sessionId} className="flex items-baseline justify-between gap-3 text-sm">
+                <span className="min-w-0 truncate text-white/80">{person.name}</span>
+                <span className="shrink-0 tabular-nums">
+                  <span className={person.cashbackCzk ? "font-semibold text-emerald-300" : "text-white/40"}>
+                    кэшбэк {person.cashbackCzk ?? 0} Kč
+                  </span>
+                  {person.cashbackSoonCzk ? (
+                    <span className="text-white/40"> · +{person.cashbackSoonCzk} завтра</span>
+                  ) : null}
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : null}
+
+        {/* A regular who didn't scan: find their account and attach it. */}
+        {data?.capabilities.canSettle ? (
+          <button
+            type="button"
+            onClick={() => setGuestsOpen(true)}
+            className="mt-2 h-8 rounded-xl border border-white/15 bg-white/5 px-3 text-xs font-semibold text-white/80 active:bg-white/10"
+          >
+            {data.people.length ? `Гости · ${data.people.length}` : "+ Гость"}
+          </button>
+        ) : null}
 
         {err ? (
           <div className="mt-3 rounded-2xl border border-red-500/20 bg-red-500/10 p-3 text-sm text-red-200">

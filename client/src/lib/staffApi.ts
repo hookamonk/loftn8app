@@ -378,6 +378,8 @@ export async function createTableOrder(payload: {
   requestId?: string;
   comment?: string;
   items: Array<{ menuItemId: number; qty: number; comment?: string }>;
+  /** Kitchen: «По готовности» (each dish when ready) or «Всё вместе». */
+  serveMode?: "readiness" | "together";
 }): Promise<ApiResult<any>> {
   const r = await tryPaths<any>(
     ["/staff/dashboard/table-orders"],
@@ -406,6 +408,8 @@ export type StationTicket = {
   /** Busy hours: when the station promised it (null on a normal day). */
   etaAt?: string | null;
   etaMinutes?: number | null;
+  /** «По готовности»: the kitchen marks each dish ready, the waiter carries out what is ready. */
+  byReadiness?: boolean;
   table: { id: number; code: string; label: string | null };
   items: Array<{
     id: string;
@@ -417,6 +421,9 @@ export type StationTicket = {
     qty: number;
     comment: string | null;
     priceCzk: number;
+    /** «По готовности» only: this dish is ready / was carried out. */
+    readyAt?: string | null;
+    servedAt?: string | null;
   }>;
   cancellations: Array<{
     id: string;
@@ -429,15 +436,60 @@ export type StationTicket = {
   }>;
 };
 
+/** Station tablet: its «Позвать официанта» — called and waiting, or someone is coming. */
+export type StationCallState = {
+  waitingSince: string | null;
+  comingRole: StaffRole | null;
+  comingAt: string | null;
+} | null;
+
 export async function listTickets(
   view: "active" | "served" = "active",
   opts?: FetchOpts
-): Promise<ApiResult<{ tickets: StationTicket[] }>> {
-  return tryPaths<{ ok: true; tickets: StationTicket[] }>(
+): Promise<ApiResult<{ tickets: StationTicket[]; stationCall: StationCallState }>> {
+  return tryPaths<{ ok: true; tickets: StationTicket[]; stationCall?: StationCallState }>(
     [`/staff/tickets?view=${view}`],
     { method: "GET" },
     { timeoutMs: LIST_TIMEOUT_MS, ...opts }
-  ).then((r) => (r.ok ? { ok: true, data: { tickets: r.data.tickets } } : r));
+  ).then((r) => (r.ok ? { ok: true, data: { tickets: r.data.tickets, stationCall: r.data.stationCall ?? null } } : r));
+}
+
+/** Kitchen, «по готовности»: one dish is ready. */
+export async function markTicketItemReady(
+  ticketId: string,
+  itemId: string
+): Promise<ApiResult<{ changed: boolean; status: TicketStatus }>> {
+  return tryPaths<{ ok: true; changed: boolean; status: TicketStatus }>(
+    [`/staff/tickets/${ticketId}/items/${encodeURIComponent(itemId)}/ready`],
+    { method: "POST", body: JSON.stringify({}) }
+  ).then((r) => (r.ok ? { ok: true, data: { changed: r.data.changed, status: r.data.status } } : r));
+}
+
+/** Kitchen / bar tablet: «Позвать официанта». */
+export async function callWaiterFromStation(): Promise<ApiResult<{ id: string }>> {
+  return tryPaths<{ ok: true; id: string }>(["/staff/tickets/call-waiter"], {
+    method: "POST",
+    body: JSON.stringify({}),
+  }).then((r) => (r.ok ? { ok: true, data: { id: r.data.id } } : r));
+}
+
+/** «Кухня / Бар зовёт официанта», one row per station. */
+export type StationCallRow = { station: MenuSection; who: string; since: string; count: number; lastId: string };
+
+export async function listStationCalls(opts?: FetchOpts): Promise<ApiResult<{ calls: StationCallRow[] }>> {
+  return tryPaths<{ ok: true; calls: StationCallRow[] }>(
+    ["/staff/dashboard/station-calls"],
+    { method: "GET" },
+    { timeoutMs: LIST_TIMEOUT_MS, ...opts }
+  ).then((r) => (r.ok ? { ok: true, data: { calls: r.data.calls } } : r));
+}
+
+/** «Иду». */
+export async function ackStationCall(station: MenuSection): Promise<ApiResult<{ closed: number }>> {
+  return tryPaths<{ ok: true; closed: number }>([`/staff/dashboard/station-calls/${station}/ack`], {
+    method: "POST",
+    body: JSON.stringify({}),
+  }).then((r) => (r.ok ? { ok: true, data: { closed: r.data.closed } } : r));
 }
 
 export async function moveTicket(
@@ -620,6 +672,8 @@ export type TablePerson = {
   attached: boolean;
   /** Cashback on their account usable right now (this venue). */
   cashbackCzk?: number;
+  /** Earned today — usable from tomorrow. */
+  cashbackSoonCzk?: number;
 };
 
 /** A registered guest found by name, e-mail, phone or card (contacts half-hidden). */

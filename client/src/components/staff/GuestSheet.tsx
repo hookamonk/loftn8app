@@ -145,6 +145,14 @@ function Sheet({ target, onClose, onChanged }: { target: GuestSheetTarget; onClo
                         {person.card ? `карта …${person.card} · ` : ""}
                         {person.attached ? "подключён вручную" : "сам отсканировал QR"}
                       </div>
+                      <div className="text-[11px] tabular-nums">
+                        <span className={person.cashbackCzk ? "font-semibold text-emerald-300" : "text-white/40"}>
+                          кэшбэк {person.cashbackCzk ?? 0} Kč
+                        </span>
+                        {person.cashbackSoonCzk ? (
+                          <span className="text-white/40"> · +{person.cashbackSoonCzk} завтра</span>
+                        ) : null}
+                      </div>
                     </div>
                     {person.attached ? (
                       <button

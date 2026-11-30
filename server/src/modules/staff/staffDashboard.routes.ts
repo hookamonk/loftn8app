@@ -19,6 +19,7 @@ import { cleanDeviceId, staffDeviceOf } from "./staffDevice";
 import { upsertOpenTableOrder } from "./openOrder";
 import { staffMenu } from "../menu/menu.routes";
 import { attachGuest, cardTail, detachGuest, openTable, searchGuests } from "./tableGuests.service";
+import { ackStationCalls, openStationCalls, stationCallTag } from "./stationCalls.service";
 import { cancelTableLines, moveTableLines, type TableLine } from "./tableLines.service";
 import { emitGuestEvent } from "../guest/guestEvents";
 import {
@@ -49,8 +50,10 @@ import {
   cancelOrderLine,
   createStationTickets,
   notifyTicketsCreated,
+  readyTag,
   refreshOrderStatus,
   ticketCountsForRole,
+  toCarryOut,
 } from "./tickets.service";
 
 export const staffDashboardRouter = Router();
@@ -128,7 +131,8 @@ async function openAlertsForRole(
   const table = { select: { code: true, label: true } } as const;
   const newest = { createdAt: "desc" } as const;
 
-  const [requests, calls, payments, newTickets, readyTickets] = await Promise.all([
+  const answersStations = role === "WAITER" || role === "MANAGER";
+  const [requests, calls, payments, newTickets, readyTickets, stationCalls] = await Promise.all([
     canTakeOrderRequests(role)
       ? prisma.staffCall.findMany({
           where: { status: "NEW", ...orderRequestWhere(), table: { venueId }, createdAt: { gte: shift.openedAt } },
@@ -169,12 +173,20 @@ async function openAlertsForRole(
       : Promise.resolve([]),
     toDeliver.length
       ? prisma.stationTicket.findMany({
-          where: { venueId, shiftId: shift.id, status: "READY", station: { in: toDeliver } },
-          select: { id: true, station: true, table },
+          where: { venueId, shiftId: shift.id, station: { in: toDeliver }, ...toCarryOut },
+          select: {
+            id: true,
+            station: true,
+            byReadiness: true,
+            table,
+            // «По готовности»: the latest batch of dishes still to carry out.
+            items: { where: { readyAt: { not: null }, servedAt: null }, select: { readyAt: true } },
+          },
           orderBy: newest,
           take: OPEN_ALERTS_LIMIT,
         })
       : Promise.resolve([]),
+    answersStations ? openStationCalls(venueId, shift.id) : Promise.resolve([]),
   ]);
 
   const code = (t: { code: string; label: string | null }) => toPublicTable(t).code;
@@ -187,12 +199,20 @@ async function openAlertsForRole(
     })),
     ...payments.map((pr) => ({ tag: `payment_pending:${pr.id}`, kind: "PAYMENT_REQUESTED", tableCode: code(pr.table) })),
     ...newTickets.map((t) => ({ tag: `ticket:${t.id}`, kind: "TICKET_NEW", tableCode: code(t.table), station: t.station })),
-    ...readyTickets.map((t) => ({
-      tag: `ticket_ready:${t.id}`,
-      kind: "TICKET_READY",
-      tableCode: code(t.table),
-      station: t.station,
-    })),
+    ...readyTickets.map((t) => {
+      const latest = t.items.reduce<Date | null>(
+        (max, item) => (item.readyAt && (!max || item.readyAt > max) ? item.readyAt : max),
+        null
+      );
+      return {
+        tag: t.byReadiness && latest ? readyTag(t.id, latest) : `ticket_ready:${t.id}`,
+        kind: "TICKET_READY",
+        tableCode: code(t.table),
+        station: t.station,
+      };
+    }),
+    // «Кухня / Бар зовёт официанта».
+    ...stationCalls.map((call) => ({ tag: stationCallTag(call.lastId), kind: "CALL_CREATED", tableCode: call.who })),
   ];
 }
 
@@ -373,7 +393,8 @@ staffDashboardRouter.get(
 
     const shift = await getActiveShiftOrThrow(venueId);
 
-    const [orderRequests, tickets, newCalls, pendingPayments, alerts] = await Promise.all([
+    const answersStations = role === "WAITER" || role === "MANAGER" || role === "ADMIN";
+    const [orderRequests, tickets, newCalls, pendingPayments, alerts, stationCalls] = await Promise.all([
       canTakeOrderRequests(role)
         ? prisma.staffCall.count({
             where: {
@@ -406,6 +427,7 @@ staffDashboardRouter.get(
           })
         : Promise.resolve(0),
       openAlertsForRole(venueId, shift, role),
+      answersStations ? openStationCalls(venueId, shift.id) : Promise.resolve([]),
     ]);
 
     res.json({
@@ -419,7 +441,8 @@ staffDashboardRouter.get(
       newOrders: orderRequests + tickets.toAccept + tickets.toDeliver,
       ticketsToAccept: tickets.toAccept,
       ticketsToDeliver: tickets.toDeliver,
-      newCalls,
+      // Guests' service calls + «Кухня / Бар зовёт официанта».
+      newCalls: newCalls + stationCalls.length,
       pendingPayments,
       alerts,
     });
@@ -441,6 +464,8 @@ const CreateTableOrderSchema = z.object({
       })
     )
     .min(1),
+  // Kitchen: «По готовности» (each dish when ready) or «Всё вместе».
+  serveMode: z.enum(["readiness", "together"]).optional(),
 });
 
 // Take a line (or part of it) off an order — manager only. The line is reduced
@@ -567,6 +592,7 @@ staffDashboardRouter.post(
         orderId: order.id,
         shiftId: shift.id,
         staffId: req.staff!.staffId,
+        serveMode: body.serveMode,
         lines: body.items.map((it) => {
           const menuItem = menuById.get(it.menuItemId)!;
           return {
@@ -847,6 +873,34 @@ const TableLinesSchema = z
   .max(100);
 
 // Manager: every table of the venue to move lines to (busy ones first).
+// «Кухня / Бар зовёт официанта»: open calls and «Иду».
+staffDashboardRouter.get(
+  "/station-calls",
+  asyncHandler(async (req, res) => {
+    const venueId = req.staff!.venueId;
+    const role = req.staff!.role;
+    const shift = await getActiveShiftOrThrow(venueId);
+    const answers = role === "WAITER" || role === "MANAGER" || role === "ADMIN";
+    const calls = answers ? await openStationCalls(venueId, shift.id) : [];
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json({ ok: true, calls });
+  })
+);
+
+staffDashboardRouter.post(
+  "/station-calls/:station/ack",
+  asyncHandler(async (req, res) => {
+    const venueId = req.staff!.venueId;
+    const shift = await getActiveShiftOrThrow(venueId);
+    const station = z.enum(["DISHES", "DRINKS", "HOOKAH"]).parse(req.params.station);
+    const result = await ackStationCalls(
+      { venueId, shiftId: shift.id, staffId: req.staff!.staffId, role: req.staff!.role },
+      station
+    );
+    res.json({ ok: true, ...result });
+  })
+);
+
 // Regulars who didn't scan: find their account, open the table, attach them.
 function settleCtx(req: any) {
   const role = req.staff!.role;
@@ -1175,7 +1229,7 @@ staffDashboardRouter.get(
           select: { userId: true, cashbackCzk: true, redeemedAmountCzk: true, availableAt: true, createdAt: true },
         })
       : [];
-    const cashbackOf = (userId: string) => summarizeLoyalty(peopleTxns.filter((txn) => txn.userId === userId)).availableCzk;
+    const loyaltyOf = (userId: string) => summarizeLoyalty(peopleTxns.filter((txn) => txn.userId === userId));
 
     res.json({
       ok: true,
@@ -1200,6 +1254,7 @@ staffDashboardRouter.get(
           card: string | null;
           attached: boolean;
           cashbackCzk: number;
+          cashbackSoonCzk: number;
         }> = [];
         for (const candidate of openSessions) {
           if (!candidate.user || seen.has(candidate.user.id)) continue;
@@ -1210,7 +1265,9 @@ staffDashboardRouter.get(
             name: candidate.user.name?.trim() || "Гость с аккаунтом",
             card: cardTail(candidate.user.cardNumber),
             attached: !!candidate.boundById,
-            cashbackCzk: cashbackOf(candidate.user.id),
+            // Usable now / earned today, usable from tomorrow (next Prague midnight).
+            cashbackCzk: loyaltyOf(candidate.user.id).availableCzk,
+            cashbackSoonCzk: loyaltyOf(candidate.user.id).pendingCzk,
           });
         }
         return people;

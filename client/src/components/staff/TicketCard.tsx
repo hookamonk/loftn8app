@@ -84,6 +84,9 @@ export function TicketCard({
   onCancelLine,
   onEta,
   czechNames = false,
+  onItemReady,
+  itemBusyId = null,
+  deliverOnly = false,
 }: {
   ticket: StationTicket;
   now: number;
@@ -98,8 +101,18 @@ export function TicketCard({
   onEta?: () => void;
   /** Kitchen tablet: dish names in Czech (falls back to the menu name). */
   czechNames?: boolean;
+  /** «По готовности»: «Готово» on each dish still cooking. */
+  onItemReady?: (line: Line) => void;
+  itemBusyId?: string | null;
+  /** «К выдаче» of a «по готовности» ticket: only the dishes ready to carry out. */
+  deliverOnly?: boolean;
 }) {
   const dish = (line: { name: string; nameCs?: string | null }) => (czechNames && line.nameCs) || line.name;
+  const byReadiness = !!ticket.byReadiness;
+  const readyCount = ticket.items.filter((line) => line.readyAt).length;
+  const lines = deliverOnly ? ticket.items.filter((line) => line.readyAt && !line.servedAt) : ticket.items;
+  const canMarkLines =
+    !!onItemReady && byReadiness && (ticket.status === "NEW" || ticket.status === "ACCEPTED");
   const lg = size === "lg";
   const cancelled = ticket.status === "CANCELLED";
   const chip = STATUS_CHIP[ticket.status];
@@ -125,6 +138,13 @@ export function TicketCard({
           {ticket.isAddon && !cancelled ? (
             <span className="rounded-full bg-sky-500/20 px-2 py-0.5 text-[11px] font-semibold text-sky-200">
               Дозаказ
+            </span>
+          ) : null}
+          {byReadiness && !cancelled ? (
+            <span
+              className={`rounded-full bg-violet-500/25 px-2 py-0.5 font-semibold text-violet-100 ${lg ? "text-xs" : "text-[11px]"}`}
+            >
+              {deliverOnly ? `Готово ${readyCount} из ${ticket.items.length}` : "По готовности"}
             </span>
           ) : null}
           {showStatus || cancelled ? (
@@ -155,9 +175,9 @@ export function TicketCard({
       ) : null}
 
       <div className={`mt-2.5 space-y-1.5 ${lg ? "text-lg" : "text-sm"}`}>
-        {ticket.items.map((line) => (
+        {lines.map((line) => (
           <div key={line.id} className="flex items-start justify-between gap-2">
-            <div className={`min-w-0 ${cancelled ? "line-through" : ""}`}>
+            <div className={`min-w-0 ${cancelled ? "line-through" : ""} ${byReadiness && line.readyAt && !deliverOnly ? "opacity-55" : ""}`}>
               <div className="text-white">
                 <span className="font-bold tabular-nums">{line.qty} ×</span> {dish(line)}
               </div>
@@ -165,6 +185,30 @@ export function TicketCard({
                 <div className={`${lg ? "text-base" : "text-xs"} font-medium text-amber-200`}>{line.comment}</div>
               ) : null}
             </div>
+            {/* «По готовности»: each dish says where it is, or the kitchen marks it ready. */}
+            {byReadiness && !cancelled && !deliverOnly ? (
+              line.servedAt ? (
+                <span className={`shrink-0 font-semibold text-white/45 ${lg ? "text-sm" : "text-[11px]"}`}>✓ вынесено</span>
+              ) : line.readyAt ? (
+                <span className={`shrink-0 font-semibold text-emerald-300 ${lg ? "text-sm" : "text-[11px]"}`}>
+                  ✓ готово {clock(line.readyAt)}
+                </span>
+              ) : canMarkLines ? (
+                <button
+                  type="button"
+                  disabled={itemBusyId === line.id}
+                  onClick={() => onItemReady!(line)}
+                  className={[
+                    "shrink-0 rounded-xl bg-emerald-400 font-semibold text-black transition active:scale-[0.98] disabled:opacity-50",
+                    lg ? "h-11 px-4 text-base" : "h-8 px-3 text-xs",
+                  ].join(" ")}
+                >
+                  {itemBusyId === line.id ? "…" : "Готово"}
+                </button>
+              ) : (
+                <span className={`shrink-0 text-white/45 ${lg ? "text-sm" : "text-[11px]"}`}>готовится</span>
+              )
+            ) : null}
             {onCancelLine && !cancelled ? (
               <button
                 type="button"
@@ -178,7 +222,7 @@ export function TicketCard({
           </div>
         ))}
 
-        {ticket.cancellations.map((line) => (
+        {(deliverOnly ? [] : ticket.cancellations).map((line) => (
           <div key={line.id} className="text-red-200/80">
             <span className="line-through">
               {line.qty} × {dish(line)}

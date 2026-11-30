@@ -15,9 +15,10 @@ import type { MenuCategory, MenuItem, MenuResponse, MenuSection } from "@/types"
  * IN PLACE (over the current tab) instead of navigating away, so the waiter
  * never loses the queue they came from and never has to find their way back.
  *
- * On save every line goes straight to its station: food → kitchen, drinks →
- * bar, hookah → hookah zone. A line may carry a comment for the station
- * (for a hookah: flavour and strength) — optional.
+ * On save every line goes straight to its station: food → kitchen, drinks and
+ * hookahs → bar. A line may carry a comment for the station (for a hookah:
+ * flavour and strength) — optional. Two dishes or more for the kitchen: the
+ * waiter says how they go out — «По готовности» (each when ready) or «Всё вместе».
  */
 
 type DraftItem = { menuItemId: number; name: string; priceCzk: number; qty: number; comment: string };
@@ -205,6 +206,17 @@ export function OrderComposer({
 
   const draftById = useMemo(() => new Map(items.map((i) => [i.menuItemId, i])), [items]);
   const totalQty = items.reduce((sum, i) => sum + i.qty, 0);
+  // Which station makes each dish (a dessert may go to the bar).
+  const stationById = useMemo(() => {
+    const map = new Map<number, MenuSection>();
+    for (const category of menu?.categories ?? []) {
+      for (const item of category.items) map.set(item.id, item.station ?? category.section);
+    }
+    return map;
+  }, [menu]);
+  const kitchenLines = items.filter((i) => stationById.get(i.menuItemId) === "DISHES").length;
+  // Two dishes or more for the kitchen: how they go out.
+  const askServeMode = kitchenLines >= 2;
   const totalCzk = items.reduce((sum, i) => sum + i.priceCzk * i.qty, 0);
 
   const add = (item: MenuItem) =>
@@ -228,7 +240,7 @@ export function OrderComposer({
         .filter((i) => i.qty > 0)
     );
 
-  const save = async () => {
+  const save = async (serveMode?: "readiness" | "together") => {
     if (!items.length || saving) return;
     setSaving(true);
 
@@ -236,6 +248,7 @@ export function OrderComposer({
       tableId,
       sessionId,
       requestId,
+      ...(serveMode ? { serveMode } : {}),
       items: items.map((i) => ({
         menuItemId: i.menuItemId,
         qty: i.qty,
@@ -250,7 +263,13 @@ export function OrderComposer({
       return;
     }
 
-    push({ kind: "success", title: "Заказ отправлен", message: `Стол ${tableCode} · ${totalCzk} Kč` });
+    push({
+      kind: "success",
+      title: "Заказ отправлен",
+      message: `Стол ${tableCode} · ${totalCzk} Kč${
+        serveMode === "readiness" ? " · по готовности" : serveMode === "together" ? " · всё вместе" : ""
+      }`,
+    });
     onSaved();
   };
 
@@ -374,14 +393,38 @@ export function OrderComposer({
             </span>
             <span className="text-lg font-bold text-white">{totalCzk} Kč</span>
           </div>
-          <button
-            type="button"
-            disabled={!items.length || saving}
-            onClick={() => void save()}
-            className="h-14 w-full rounded-2xl bg-white text-base font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
-          >
-            {saving ? "Отправляем…" : "Отправить заказ"}
-          </button>
+          {askServeMode ? (
+            <>
+              <div className="mb-1.5 text-xs font-semibold text-white/55">Кухня отдаёт:</div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void save("readiness")}
+                  className="h-14 rounded-2xl bg-white text-base font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
+                >
+                  {saving ? "…" : "По готовности"}
+                </button>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void save("together")}
+                  className="h-14 rounded-2xl bg-white text-base font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
+                >
+                  {saving ? "…" : "Всё вместе"}
+                </button>
+              </div>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={!items.length || saving}
+              onClick={() => void save()}
+              className="h-14 w-full rounded-2xl bg-white text-base font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
+            >
+              {saving ? "Отправляем…" : "Отправить заказ"}
+            </button>
+          )}
         </div>
       </div>
     </div>

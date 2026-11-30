@@ -3,13 +3,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+  callWaiterFromStation,
   joinShift,
   listCalls,
   listTickets,
+  markTicketItemReady,
   moveTicket,
   staffLogout,
   updateCallStatus,
   type StaffCall,
+  type StationCallState,
   type StationTicket,
 } from "@/lib/staffApi";
 import { useStaffSession } from "@/providers/staffSession";
@@ -169,6 +172,11 @@ export default function StaffStationPage() {
   const [noShift, setNoShift] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  // «По готовности»: the dish whose «Готово» is being sent.
+  const [itemBusyId, setItemBusyId] = useState<string | null>(null);
+  // «Позвать официанта»: called and waiting / someone is coming.
+  const [stationCall, setStationCall] = useState<StationCallState>(null);
+  const [calling, setCalling] = useState(false);
   const [etaTarget, setEtaTarget] = useState<EtaTarget | null>(null);
   const [soundOn, setSoundOn] = useState(() => isAudioArmed());
   const [now, setNow] = useState(() => Date.now());
@@ -477,6 +485,7 @@ export default function StaffStationPage() {
     setErr(null);
     noticeTickets(result.data.tickets);
     setTickets(result.data.tickets);
+    setStationCall(result.data.stationCall);
     // The order is on screen now — and its alert sounds with it.
     flushSounds(startedAt);
 
@@ -554,6 +563,29 @@ export default function StaffStationPage() {
     await load({ fresh: true }).catch(() => {});
   };
 
+  // «По готовности»: one dish is ready — the waiters hear it.
+  const readyItem = async (ticket: StationTicket, itemId: string) => {
+    setItemBusyId(itemId);
+    const result = await markTicketItemReady(ticket.id, itemId);
+    setItemBusyId(null);
+    if (!result.ok) push({ kind: "error", title: "Ошибка", message: result.error });
+    await load({ fresh: true }).catch(() => {});
+  };
+
+  // «Позвать официанта»: every waiter and the manager hear it.
+  const callWaiter = async () => {
+    if (calling) return;
+    setCalling(true);
+    const result = await callWaiterFromStation();
+    setCalling(false);
+    if (!result.ok) {
+      push({ kind: "error", title: "Не получилось позвать", message: result.error });
+      return;
+    }
+    push({ kind: "success", title: "Официанта позвали" });
+    await load({ fresh: true }).catch(() => {});
+  };
+
   const acceptCall = async (call: StaffCall) => {
     setBusyId(call.id);
     setCalls((current) => current.filter((c) => c.id !== call.id));
@@ -616,13 +648,16 @@ export default function StaffStationPage() {
             }
           : ticket.status === "ACCEPTED"
           ? {
-              label: "Готово",
+              // «По готовности»: whatever is still cooking, all at once.
+              label: ticket.byReadiness ? "Всё готово" : "Готово",
               tone: "accent",
               busy: busyId === ticket.id,
               onClick: () => void run(ticket, "ready"),
             }
           : null
       }
+      onItemReady={ticket.byReadiness ? (line) => void readyItem(ticket, line.id) : undefined}
+      itemBusyId={itemBusyId}
       // Busy hours: «Выдача через 10–40 мин», the waiter sees it too.
       onEta={() =>
         setEtaTarget({ ticketId: ticket.id, tableCode: ticket.table.code, current: ticket.etaMinutes ?? null })
@@ -786,7 +821,42 @@ export default function StaffStationPage() {
             void load({ fresh: true }).catch(() => {});
           }}
         />
+
+        {/* Room for the «Позвать официанта» button, so it never hides a card. */}
+        <div className="h-24" aria-hidden />
       </div>
+
+      {/* «Позвать официанта»: bottom corner, always at hand. */}
+      {!noShift ? (
+        <button
+          type="button"
+          disabled={calling}
+          onClick={() => void callWaiter()}
+          className={[
+            "fixed z-40 flex h-16 items-center gap-2.5 rounded-2xl px-5 text-lg font-semibold shadow-2xl shadow-black/60 transition active:scale-[0.98] disabled:opacity-60",
+            "bottom-[max(1rem,env(safe-area-inset-bottom))] right-[max(1rem,env(safe-area-inset-right))]",
+            stationCall?.waitingSince
+              ? "bg-amber-400 text-black"
+              : stationCall?.comingAt
+              ? "bg-emerald-400 text-black"
+              : "border border-white/20 bg-[#1b1b22] text-white",
+          ].join(" ")}
+        >
+          <svg aria-hidden viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="2">
+            <path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" strokeLinecap="round" />
+          </svg>
+          {/* Called and waiting: the same words, the colour says it (amber). */}
+          {calling
+            ? "Зовём…"
+            : stationCall?.comingAt
+            ? stationCall.comingRole === "MANAGER"
+              ? "Менеджер идёт"
+              : "Официант идёт"
+            : "Позвать официанта"}
+        </button>
+      ) : null}
     </div>
   );
 }
+
