@@ -115,8 +115,16 @@ export default function StaffTableDetailsPage() {
       return;
     }
 
-    push({ kind: "success", title: "Оплата принята", message: "Счёт закрыт." });
     emitStaffLiveSync("payment-confirmed");
+
+    // The whole table is paid: it is closed — back to the tables.
+    if (result.data?.tableClosed) {
+      push({ kind: "success", title: `Стол ${data.table.code} оплачен и закрыт` });
+      router.replace("/staff/tables");
+      return;
+    }
+
+    push({ kind: "success", title: "Оплата принята", message: "Счёт закрыт." });
     await load({ silent: true });
   };
 

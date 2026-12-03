@@ -196,7 +196,7 @@ export default function AuthPage() {
   useEscapeToClose(anonOpen, () => setAnonOpen(false));
   useEscapeToClose(!!pendingSocial, () => setPendingSocial(null));
 
-  const venueName = ready ? getVenueName() : "LOFT№8 Žižkov";
+  const venueName = ready ? getVenueName() : "LOFT№8";
   const targetPath = nextPath ?? "/menu";
   const cabinetMode = nextPath === "/cabinet";
 

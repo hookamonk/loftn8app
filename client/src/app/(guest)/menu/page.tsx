@@ -135,7 +135,7 @@ export default function Page() {
 
 function MenuPage() {
   const { isCz, ready, lang } = useI18n();
-  const venueName = ready ? getVenueName() : "LOFT№8 Žižkov";
+  const venueName = ready ? getVenueName() : "LOFT№8";
 
   // Show Czech content when CZ is selected, fall back to the base (English) text.
   const tName = (it: { name: string; nameCs?: string | null }) => (isCz ? it.nameCs || it.name : it.name);

@@ -1112,21 +1112,6 @@ guestRouter.get(
 );
 
 guestRouter.post(
-  "/session/stay",
-  guestSessionAuth,
-  asyncHandler(async (req, res) => {
-    const session = req.guestSession!;
-    // Guest chose to stay and order more after paying — suspend the
-    // post-payment auto-end until the next payment re-arms the prompt.
-    await prisma.guestSession.updateMany({
-      where: { id: session.id, endedAt: null },
-      data: { stayOptIn: true },
-    });
-    res.json({ ok: true });
-  })
-);
-
-guestRouter.post(
   "/session/leave",
   guestSessionAuth,
   asyncHandler(async (req, res) => {

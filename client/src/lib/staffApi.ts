@@ -651,12 +651,17 @@ export type StaffActiveTableDetails = {
   };
 };
 
-export async function listActiveTables(opts?: FetchOpts): Promise<ApiResult<{ tables: StaffActiveTable[] }>> {
-  return tryPaths<{ ok: true; tables: StaffActiveTable[] }>(
+/** A table nobody sits at — waiters and managers open it with one tap. */
+export type StaffFreeTable = { id: number; code: string };
+
+export async function listActiveTables(
+  opts?: FetchOpts
+): Promise<ApiResult<{ tables: StaffActiveTable[]; freeTables: StaffFreeTable[] }>> {
+  return tryPaths<{ ok: true; tables: StaffActiveTable[]; freeTables?: StaffFreeTable[] }>(
     ["/staff/dashboard/tables"],
     { method: "GET" },
     { timeoutMs: LIST_TIMEOUT_MS, ...opts }
-  ).then((r) => (r.ok ? { ok: true, data: { tables: r.data.tables } } : r));
+  ).then((r) => (r.ok ? { ok: true, data: { tables: r.data.tables, freeTables: r.data.freeTables ?? [] } } : r));
 }
 
 /** Manager: a chosen line and how many of it. */

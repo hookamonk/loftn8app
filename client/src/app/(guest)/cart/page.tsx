@@ -120,7 +120,7 @@ const card =
 
 export default function CartPage() {
   const { isCz, ready } = useI18n();
-  const venueName = ready ? getVenueName() : "LOFT№8 Žižkov";
+  const venueName = ready ? getVenueName() : "LOFT№8";
   const { feed, refresh } = useGuestFeed();
   const { me } = useAuth();
   const { push } = useToast();

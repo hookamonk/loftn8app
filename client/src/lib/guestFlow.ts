@@ -30,3 +30,32 @@ export function consumeAnonBypassAuthOnce() {
     return false;
   }
 }
+
+// Why the guest's visit just ended, for the thank-you on the home screen:
+// "paid" — the table was paid and closed; "ended" — closed for another reason.
+const VISIT_ENDED_KEY = "loftn8VisitEnded";
+export type VisitEnded = "paid" | "ended";
+
+export function markVisitEnded(reason: VisitEnded) {
+  if (!canUseSessionStorage()) return;
+
+  try {
+    // A paid visit is never downgraded to a plain "ended".
+    if (reason === "ended" && window.sessionStorage.getItem(VISIT_ENDED_KEY) === "paid") return;
+    window.sessionStorage.setItem(VISIT_ENDED_KEY, reason);
+  } catch {
+    // ignore storage failures
+  }
+}
+
+export function consumeVisitEnded(): VisitEnded | null {
+  if (!canUseSessionStorage()) return null;
+
+  try {
+    const value = window.sessionStorage.getItem(VISIT_ENDED_KEY);
+    window.sessionStorage.removeItem(VISIT_ENDED_KEY);
+    return value === "paid" || value === "ended" ? value : null;
+  } catch {
+    return null;
+  }
+}

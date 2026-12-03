@@ -791,7 +791,20 @@ staffDashboardRouter.get(
     const sortedTables = tables
       .sort((left, right) => left.table.code.localeCompare(right.table.code, undefined, { numeric: true }));
 
-    res.json({ ok: true, tables: sortedTables });
+    // Waiters and managers see every other table of the venue too, to open it
+    // with one tap (guests who didn't scan, pre-orders).
+    const freeTables = canHandlePayments(role)
+      ? (
+          await prisma.table.findMany({
+            where: { venueId, id: { notIn: Array.from(sessionsByTable.keys()) } },
+            select: { id: true, code: true, label: true },
+          })
+        )
+          .map((table) => ({ id: table.id, code: toPublicTable(table).code }))
+          .sort((left, right) => left.code.localeCompare(right.code, undefined, { numeric: true }))
+      : [];
+
+    res.json({ ok: true, tables: sortedTables, freeTables });
   })
 );
 
@@ -1904,6 +1917,38 @@ const ConfirmPaymentSchema = z.object({
   amountCzk: z.coerce.number().int().min(1).optional(),
 });
 
+/**
+ * Close every open session at the table once its whole bill is paid (nothing
+ * unpaid, no other bill waiting). The bill is table-wide within the shift, so
+ * all sessions of that shift close together. Returns whether it closed.
+ */
+async function closeTableIfFullyPaid(tableId: number, paidSessionId: string) {
+  const paidSession = await prisma.guestSession.findUnique({
+    where: { id: paidSessionId },
+    select: { shiftId: true },
+  });
+  if (!paidSession) return false;
+
+  const openSessions = await prisma.guestSession.findMany({
+    where: paidSession.shiftId
+      ? { tableId, shiftId: paidSession.shiftId, endedAt: null }
+      : { id: paidSessionId, endedAt: null },
+    select: { id: true, endedAt: true, startedAt: true },
+    orderBy: { startedAt: "asc" },
+  });
+  if (openSessions.length === 0) return false;
+
+  const closure = await getGuestSessionClosureState(openSessions[0].id, openSessions[0]);
+  if ("missing" in closure || "ended" in closure) return false;
+  if (!closure.hasConfirmedPayment || !closure.billFullyPaid) return false;
+
+  const closed = await prisma.guestSession.updateMany({
+    where: { id: { in: openSessions.map((session) => session.id) }, endedAt: null },
+    data: { endedAt: new Date() },
+  });
+  return closed.count > 0;
+}
+
 staffDashboardRouter.post(
   "/payments/:id/confirm",
   validate(ConfirmPaymentSchema),
@@ -2091,36 +2136,29 @@ staffDashboardRouter.post(
       return { updated, confirmation, loyalty: loyaltyTxn, loyaltyAppliedCzk };
     });
 
-    emitGuestEvent(result.updated?.tableId, "payment-confirmed");
+    // The whole table is paid → the visit is over: the table closes now, for
+    // every phone at it and for a table opened by staff. A guest who wants
+    // more scans the QR again and starts a new bill. A part of the bill paid
+    // (split between people) leaves the table open until the rest is paid.
+    const paidTableId = result.updated?.tableId;
+    const paidSessionId = result.updated?.sessionId;
+    const tableClosed =
+      typeof paidTableId === "number" && typeof paidSessionId === "string"
+        ? await closeTableIfFullyPaid(paidTableId, paidSessionId).catch((e) => {
+            // The payment itself is saved; the post-payment sweep frees the table later.
+            console.warn("closeTableIfFullyPaid failed", e);
+            return false;
+          })
+        : false;
+
+    emitGuestEvent(paidTableId, tableClosed ? "session-ended" : "payment-confirmed");
     emitStaffEvent(venueId, { kind: "DATA_CHANGED" });
 
     void notifyGuestPayment(id, "confirmed").catch((e) => {
       console.warn("guest push notifyGuestPayment(confirmed) failed", e);
     });
 
-    // Re-arm the post-payment "stay or leave?" prompt for everyone at the table
-    // (clear any previous "stay" choice). The table is NOT force-freed here:
-    // once the bill is fully paid the guest is asked whether to stay and order
-    // more; if they decline or do nothing, the session auto-ends after the
-    // grace period (GUEST_SESSION_AUTO_END_AFTER_PAYMENT_MINUTES) — surfaced to
-    // staff via the /tables expiry sweep.
-    const paidTableId = result.updated?.tableId;
-    const paidSessionId = result.updated?.sessionId;
-    if (typeof paidTableId === "number") {
-      // Re-arm the "stay or leave?" prompt only for the session that just paid —
-      // don't clobber another guest's earlier "stay" choice.
-      if (paidSessionId) {
-        await prisma.guestSession
-          .updateMany({
-            where: { id: paidSessionId, endedAt: null, stayOptIn: true },
-            data: { stayOptIn: false },
-          })
-          .catch(() => {});
-      }
-      emitGuestEvent(paidTableId, "payment-confirmed");
-    }
-
-    res.json({ ok: true, ...result });
+    res.json({ ok: true, ...result, tableClosed });
   })
 );
 

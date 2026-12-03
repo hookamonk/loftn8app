@@ -11,7 +11,8 @@ import React, {
 import { usePathname, useRouter } from "next/navigation";
 import { storage } from "@/lib/storage";
 import { api } from "@/lib/api";
-import { getVenueSlug, setVenueSlug, VENUE_CHANGE_EVENT } from "@/lib/venue";
+import { setVenueSlug, VENUE_CHANGE_EVENT } from "@/lib/venue";
+import { markVisitEnded, type VisitEnded } from "@/lib/guestFlow";
 
 type GuestSessionMeResponse =
   | {
@@ -33,7 +34,7 @@ type GuestSessionMeResponse =
 type SessionState = {
   tableCode: string | null;
   setTableCode: (code: string | null) => void;
-  clearSession: (opts?: { redirect?: boolean }) => void;
+  clearSession: (opts?: { redirect?: boolean; visitEnded?: VisitEnded }) => void;
   sessionReady: boolean;
   sessionError: string | null;
   restoreSession: () => Promise<void>;
@@ -47,6 +48,23 @@ const SESSION_WATCHDOG_MS = 10000;
 function isGuestProtectedPath(pathname: string) {
   return pathname === "/menu" || pathname === "/cart" || pathname === "/call" || pathname === "/profile";
 }
+
+/**
+ * A QR / table link is being opened (`/b/<venue>/t/<table>`, `/t/<table>`,
+ * `/<venue>/tables/<table>`, `/?table=<table>`). That page opens the table
+ * itself; restoring what the phone remembers from an older visit at the same
+ * moment would race it and could land the guest in another venue.
+ */
+function isTableEntryUrl() {
+  if (typeof window === "undefined") return false;
+  const path = window.location.pathname;
+  if (/^\/t\/[^/]+\/?$/.test(path)) return true;
+  if (/^\/b\/[^/]+\/t\/[^/]+\/?$/.test(path)) return true;
+  if (/^\/[^/]+\/tables\/[^/]+\/?$/.test(path)) return true;
+  return path === "/" && new URLSearchParams(window.location.search).has("table");
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function SessionProvider({ children }: { children: React.ReactNode }) {
   const router = useRouter();
@@ -65,13 +83,15 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     else storage.del(TABLE_KEY);
   };
 
-  const clearSession = (opts?: { redirect?: boolean }) => {
+  const clearSession = (opts?: { redirect?: boolean; visitEnded?: VisitEnded }) => {
     _setTableCode(null);
     setSessionReady(false);
     setSessionError("No table selected");
     storage.del(TABLE_KEY);
 
     if (opts?.redirect && isGuestProtectedPath(pathname)) {
+      // The home screen thanks the guest instead of a bare "scan the QR".
+      if (opts.visitEnded) markVisitEnded(opts.visitEnded);
       router.replace("/");
     }
   };
@@ -89,8 +109,15 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       }
 
       // 1) пробуем использовать существующую guest session
+      //    (one retry if the network failed — never re-open a table instead)
+      let guestSession: GuestSessionMeResponse | null = null;
       try {
-        const guestSession = await api<GuestSessionMeResponse>("/guest/me");
+        guestSession = await api<GuestSessionMeResponse>("/guest/me");
+      } catch {
+        await sleep(1500);
+        guestSession = await api<GuestSessionMeResponse>("/guest/me").catch(() => null);
+      }
+      if (guestSession) {
         if (guestSession.ok && guestSession.session) {
           const actualCode = guestSession.session.table.code;
           const actualVenueSlug = guestSession.session.venue?.slug;
@@ -105,46 +132,20 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
           return;
         }
         if (guestSession.expired) {
-          clearSession({ redirect: true });
+          clearSession({ redirect: true, visitEnded: "ended" });
           return;
         }
-      } catch {
-        // ignore
       }
 
-      // 2) если есть tableCode — восстанавливаем session молча
+      // 2) No live session on this phone: the visit is over. A table code
+      //    remembered from it is NOT re-opened silently (that sat guests at
+      //    an old table, even in another venue) — the guest scans the QR.
       const code = savedCode ?? tableCode;
       if (code) {
-        try {
-          const created = await api<{
-            ok: true;
-            session: {
-              table: { code: string };
-              venue?: { slug: string | null } | null;
-            };
-          }>("/guest/session", {
-            method: "POST",
-            body: JSON.stringify({ tableCode: code, venueSlug: getVenueSlug() }),
-          });
-          const actualCode = created.session.table.code;
-          const actualVenueSlug = created.session.venue?.slug;
-          if (actualVenueSlug) {
-            setVenueSlug(actualVenueSlug);
-          }
-          if (actualCode && actualCode !== tableCode) {
-            _setTableCode(actualCode);
-            storage.set(TABLE_KEY, actualCode);
-          }
-          setSessionReady(true);
-          return;
-        } catch (e: any) {
-          storage.del(TABLE_KEY);
-          _setTableCode(null);
-          setSessionError(e?.message ?? "Failed to restore table session");
-        }
-      } else {
-        setSessionError("No table selected");
+        storage.del(TABLE_KEY);
+        _setTableCode(null);
       }
+      setSessionError("No table selected");
 
       setSessionReady(false);
     } finally {
@@ -153,6 +154,9 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   };
 
   useEffect(() => {
+    // Opening a table link: that page opens the table and restores the
+    // session itself — don't bring back an older visit in parallel.
+    if (isTableEntryUrl()) return;
     const savedCode = storage.get(TABLE_KEY, null as string | null);
     if (savedCode) {
       _setTableCode(savedCode);
@@ -197,7 +201,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         if (stopped) return;
 
         if (!guestSession.ok || !guestSession.session) {
-          clearSession({ redirect: true });
+          clearSession({ redirect: true, visitEnded: guestSession.expired ? "ended" : undefined });
         }
       } catch {
         // ignore transient request failures here

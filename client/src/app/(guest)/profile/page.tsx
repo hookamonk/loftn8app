@@ -10,7 +10,7 @@ import { useRouter } from "next/navigation";
 export default function ProfilePage() {
   const router = useRouter();
   const { isCz, ready } = useI18n();
-  const venueName = ready ? getVenueName() : "LOFT№8 Žižkov";
+  const venueName = ready ? getVenueName() : "LOFT№8";
   const { me, loading } = useAuth();
   const { feed } = useGuestFeed();
 

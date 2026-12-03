@@ -156,6 +156,9 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
   const [feed, setFeed] = useState<GuestFeed | null>(null);
   const [loading, setLoading] = useState(false);
   const inFlightRef = useRef<Promise<void> | null>(null);
+  // The last feed seen, to tell a paid visit from one closed for another reason.
+  const feedRef = useRef<GuestFeed | null>(null);
+  feedRef.current = feed;
 
   const enabled = sessionReady && isGuestSurface(pathname);
   const waitingForStaffOrder =
@@ -226,8 +229,14 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
           message.includes("Session not found or ended");
 
         if (sessionExpired) {
+          // A visit only ends with a bill on it once that bill is paid.
+          const last = feedRef.current;
+          const paid = Boolean(
+            last?.closure?.billFullyPaid ||
+              last?.payments?.some((payment) => payment.status === "PENDING" || payment.status === "CONFIRMED")
+          );
           setFeed(null);
-          clearSession({ redirect: true });
+          clearSession({ redirect: true, visitEnded: paid ? "paid" : "ended" });
         } else if (!silent) {
           setFeed(null);
         }

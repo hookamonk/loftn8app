@@ -178,7 +178,7 @@ function HookahCard({
 
 export default function CallPage() {
   const { isCz, ready, lang } = useI18n();
-  const venueName = ready ? getVenueName() : "LOFT№8 Žižkov";
+  const venueName = ready ? getVenueName() : "LOFT№8";
   const { me, loading } = useAuth();
   const { feed, refresh } = useGuestFeed();
   const { push } = useToast();

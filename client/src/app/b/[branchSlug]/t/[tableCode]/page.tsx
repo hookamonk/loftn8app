@@ -12,9 +12,6 @@ export default function BranchTableEntryPage() {
     let cancelled = false;
 
     async function run() {
-      await refreshVenueCatalog();
-      if (cancelled) return;
-
       const branchSlug = decodeURIComponent(params.branchSlug);
       const tableCode = decodeURIComponent(params.tableCode);
       const resolved = resolveVenueSlug(branchSlug);
@@ -24,8 +21,15 @@ export default function BranchTableEntryPage() {
         return;
       }
 
+      // The venue printed in the QR is the only truth: store it at once and
+      // hand it to the table page in the link, so nothing remembered on the
+      // phone (an older visit to another venue) can replace it.
       setVenueSlug(resolved);
-      router.replace(`/t/${encodeURIComponent(tableCode)}`);
+
+      await refreshVenueCatalog();
+      if (cancelled) return;
+
+      router.replace(`/t/${encodeURIComponent(tableCode)}?v=${encodeURIComponent(resolved)}`);
     }
 
     void run();

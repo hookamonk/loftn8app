@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { api } from "@/lib/api";
 import { consumeAnonBypassAuthOnce } from "@/lib/guestFlow";
-import { getVenueSlug, setVenueSlug } from "@/lib/venue";
+import { getStoredVenueSlug, getVenueCatalog, resolveVenueSlug, setVenueSlug, type VenueSlug } from "@/lib/venue";
 import { useSession } from "@/providers/session";
 import { useI18n } from "@/providers/i18n";
 import type { AuthMeResponse } from "@/types";
@@ -42,12 +42,28 @@ export default function TableEntry() {
   const { setTableCode, restoreSession } = useSession();
   const { isCz } = useI18n();
   const [err, setErr] = useState<string | null>(null);
+  // A link without the venue on a phone that has never chosen one: ask, never guess.
+  const [askVenue, setAskVenue] = useState(false);
+  const [pickedVenue, setPickedVenue] = useState<VenueSlug | null>(null);
 
   useEffect(() => {
     const run = async () => {
       try {
         const raw = decodeURIComponent(params.tableCode);
         const tableCode = normalizeToTableSlug(raw);
+
+        // The venue comes from the QR link (?v=…); only a link without one
+        // falls back to the venue this phone already chose.
+        const venueFromLink = resolveVenueSlug(searchParams.get("v"));
+        const venueSlug = venueFromLink ?? pickedVenue ?? getStoredVenueSlug();
+        if (!venueSlug) {
+          setAskVenue(true);
+          return;
+        }
+        setAskVenue(false);
+        if (getStoredVenueSlug() !== venueSlug) {
+          setVenueSlug(venueSlug);
+        }
 
         const created = await api<{
           ok: true;
@@ -56,7 +72,7 @@ export default function TableEntry() {
           };
         }>("/guest/session", {
           method: "POST",
-          body: JSON.stringify({ tableCode, venueSlug: getVenueSlug() }),
+          body: JSON.stringify({ tableCode, venueSlug }),
         });
 
         if (created.session.venue?.slug) {
@@ -85,7 +101,34 @@ export default function TableEntry() {
     };
 
     void run();
-  }, [params.tableCode, restoreSession, router, searchParams, setTableCode]);
+  }, [params.tableCode, pickedVenue, restoreSession, router, searchParams, setTableCode]);
+
+  if (askVenue) {
+    return (
+      <main className="mx-auto max-w-md px-4 pb-28 pt-5">
+        <div className="flex min-h-[40vh] items-start justify-center pt-10">
+          <div className="flex w-full flex-col items-center">
+            <img src="/logo.svg" alt="LOFT№8" className="h-12 w-12 opacity-90" />
+            <div className="mt-3 text-sm font-medium text-white/85">
+              {isCz ? "Vyberte podnik" : "Choose your venue"}
+            </div>
+            <div className="mt-4 flex w-full flex-col gap-2">
+              {getVenueCatalog().map((venue) => (
+                <button
+                  key={venue.slug}
+                  type="button"
+                  onClick={() => setPickedVenue(venue.slug)}
+                  className="h-12 w-full rounded-2xl border border-white/12 bg-white/6 text-sm font-semibold text-white"
+                >
+                  {venue.name}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </main>
+    );
+  }
 
   return (
     <main className="mx-auto max-w-md px-4 pb-28 pt-5">

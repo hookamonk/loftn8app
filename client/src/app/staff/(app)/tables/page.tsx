@@ -1,13 +1,14 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
-import { listActiveTables, type StaffActiveTable } from "@/lib/staffApi";
+import { listActiveTables, openTable, type StaffActiveTable, type StaffFreeTable } from "@/lib/staffApi";
 import { usePolling } from "@/lib/usePolling";
 import { useScreenRefresh } from "@/lib/staffScreenRefresh";
 import { subscribeStaffLiveSync } from "@/lib/staffLiveSync";
 import { useStaffSession } from "@/providers/staffSession";
-import { OpenTableSheet } from "@/components/staff/OpenTableSheet";
+import { useToast } from "@/providers/toast";
 
 const card =
   "rounded-3xl border border-white/10 bg-white/[0.05] p-3.5";
@@ -32,11 +33,15 @@ function formatTime(value?: string | null) {
 }
 
 export default function StaffTablesPage() {
+  const router = useRouter();
+  const { push } = useToast();
   const [tables, setTables] = useState<StaffActiveTable[]>([]);
+  const [freeTables, setFreeTables] = useState<StaffFreeTable[]>([]);
+  const [openingId, setOpeningId] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
-  const [openSheet, setOpenSheet] = useState(false);
   const { staff } = useStaffSession();
-  // Waiters and managers open a table for guests who didn't scan.
+  // Waiters and managers open a free table with one tap (guests who didn't
+  // scan, pre-orders); a regular is added in the table card («+ Гость»).
   const canOpen = staff?.role === "WAITER" || staff?.role === "MANAGER" || staff?.role === "ADMIN";
   const [err, setErr] = useState<string | null>(null);
   const [last, setLast] = useState<number | null>(null);
@@ -63,7 +68,20 @@ export default function StaffTablesPage() {
     }
 
     setTables(result.data.tables);
+    setFreeTables(result.data.freeTables);
     setLast(Date.now());
+  };
+
+  const openFree = async (table: StaffFreeTable) => {
+    if (openingId !== null) return;
+    setOpeningId(table.id);
+    const result = await openTable(table.id);
+    if (!result.ok) {
+      setOpeningId(null);
+      push({ kind: "error", title: "Стол не открылся", message: result.error });
+      return;
+    }
+    router.push(`/staff/tables/${table.id}`);
   };
 
   const { tick } = usePolling(() => load({ silent: true }), {
@@ -117,16 +135,6 @@ export default function StaffTablesPage() {
         ) : null}
       </div>
 
-      {canOpen ? (
-        <button
-          type="button"
-          onClick={() => setOpenSheet(true)}
-          className="mt-3 h-11 w-full rounded-2xl border border-white/15 bg-white/[0.06] text-sm font-semibold text-white active:bg-white/10"
-        >
-          + Открыть стол
-        </button>
-      ) : null}
-
       {loading ? <div className="mt-4 text-sm text-white/60">Загрузка…</div> : null}
 
       <div className="mt-4 grid grid-cols-2 gap-3">
@@ -178,10 +186,28 @@ export default function StaffTablesPage() {
         })}
       </div>
 
-      <OpenTableSheet open={openSheet} onClose={() => setOpenSheet(false)} />
-
       {!loading && tables.length === 0 ? (
         <div className={`${card} mt-4 text-sm text-white/60`}>Сейчас нет активных столов.</div>
+      ) : null}
+
+      {/* Every other table: one tap opens it and its card comes up. */}
+      {canOpen && freeTables.length > 0 ? (
+        <div className="mt-5">
+          <div className="mb-2 px-1 text-xs font-semibold text-white/45">Свободные · {freeTables.length}</div>
+          <div className="grid grid-cols-4 gap-2">
+            {freeTables.map((table) => (
+              <button
+                key={table.id}
+                type="button"
+                disabled={openingId !== null}
+                onClick={() => void openFree(table)}
+                className="h-12 rounded-xl border border-white/12 bg-white/[0.06] text-sm font-bold text-white transition active:scale-[0.98] disabled:opacity-60"
+              >
+                {openingId === table.id ? "…" : table.code}
+              </button>
+            ))}
+          </div>
+        </div>
       ) : null}
     </div>
   );

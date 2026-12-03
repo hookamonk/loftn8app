@@ -1,15 +1,26 @@
 "use client";
 
-import { Suspense, useEffect } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useI18n } from "@/providers/i18n";
 import { useAuth } from "@/providers/auth";
+import { consumeVisitEnded, type VisitEnded } from "@/lib/guestFlow";
 
 function HomeContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { isCz } = useI18n();
   const { me } = useAuth();
+  // Just closed (bill paid): thank the guest; ordering more = scan again.
+  const [visitEnded, setVisitEnded] = useState<VisitEnded | null>(null);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const reason = consumeVisitEnded();
+      if (reason) setVisitEnded(reason);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   // QR links of the form `…/?table=5` go straight to the table entry.
   useEffect(() => {
@@ -30,10 +41,24 @@ function HomeContent() {
         <div className="w-full rounded-3xl border border-white/10 bg-white/5 p-6 text-center shadow-2xl backdrop-blur">
           <img src="/logo.svg" alt="LOFT№8" className="mx-auto h-12 w-12 opacity-90" />
           <div className="mt-4 text-lg font-semibold text-white">
-            {isCz ? "Naskenujte QR kód na stole" : "Scan the QR code on your table"}
+            {visitEnded === "paid"
+              ? isCz
+                ? "Účet je uhrazen — děkujeme!"
+                : "Your bill is paid — thank you!"
+              : visitEnded === "ended"
+              ? isCz
+                ? "Děkujeme za návštěvu!"
+                : "Thank you for your visit!"
+              : isCz
+              ? "Naskenujte QR kód na stole"
+              : "Scan the QR code on your table"}
           </div>
           <div className="mt-2 text-sm text-white/70">
-            {isCz
+            {visitEnded
+              ? isCz
+                ? "Chcete si ještě něco objednat? Naskenujte QR kód na stole."
+                : "Want to order more? Scan the QR code on your table."
+              : isCz
               ? "Pro objednávku nebo přivolání obsluhy naskenujte QR kód na vašem stole telefonem."
               : "To order or call staff, scan the QR code on your table with your phone."}
           </div>

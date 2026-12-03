@@ -1,7 +1,6 @@
 import { Suspense } from "react";
 import { BottomNav } from "@/components/BottomNav";
 import { GuestBranchGuard } from "@/components/GuestBranchGuard";
-import { PostPaymentPrompt } from "@/components/PostPaymentPrompt";
 
 export default function GuestLayout({ children }: { children: React.ReactNode }) {
   return (
@@ -11,7 +10,6 @@ export default function GuestLayout({ children }: { children: React.ReactNode })
         <div className="pb-28">{children}</div>
       </Suspense>
       <BottomNav />
-      <PostPaymentPrompt />
     </>
   );
 }
