@@ -347,22 +347,32 @@ export type StaffOrderRequest = {
   createdAt: string;
   table: { id: number; code: string; label: string | null };
   session: { id: string; user: { id: string; name: string; phone: string | null } | null };
-  items?: Array<{ menuItemId: number; name: string; qty: number; priceCzk: number }>;
+  items?: Array<{ menuItemId: number; name: string; portion?: string | null; qty: number; priceCzk: number }>;
 };
+
+/**
+ * «PILSNER URQUELL · 0,5L»: the same drink comes in two sizes under one name,
+ * so staff always see which one. The name is only ever shown, never sent back.
+ */
+function withPortion<T extends { name: string; portion?: string | null }>(line: T): T {
+  return line.portion ? { ...line, name: `${line.name} · ${line.portion}` } : line;
+}
+const requestWithPortions = (request: StaffOrderRequest): StaffOrderRequest =>
+  request.items ? { ...request, items: request.items.map(withPortion) } : request;
 
 export async function listOrderRequests(opts?: FetchOpts): Promise<ApiResult<{ requests: StaffOrderRequest[] }>> {
   return tryPaths<{ ok: true; requests: StaffOrderRequest[] }>(
     ["/staff/dashboard/order-requests"],
     { method: "GET" },
     { timeoutMs: LIST_TIMEOUT_MS, ...opts }
-  ).then((r) => (r.ok ? { ok: true, data: { requests: r.data.requests } } : r));
+  ).then((r) => (r.ok ? { ok: true, data: { requests: r.data.requests.map(requestWithPortions) } } : r));
 }
 
 export async function connectOrderRequest(id: string): Promise<ApiResult<{ request: StaffOrderRequest }>> {
   return tryPaths<{ ok: true; request: StaffOrderRequest }>(
     [`/staff/dashboard/order-requests/${id}/connect`],
     { method: "POST", body: JSON.stringify({}) }
-  ).then((r) => (r.ok ? { ok: true, data: { request: r.data.request } } : r));
+  ).then((r) => (r.ok ? { ok: true, data: { request: requestWithPortions(r.data.request) } } : r));
 }
 
 export async function dismissOrderRequest(id: string): Promise<ApiResult<{ ok: true }>> {
@@ -418,6 +428,8 @@ export type StationTicket = {
     name: string;
     /** Czech dish name — what the kitchen tablet shows. */
     nameCs?: string | null;
+    /** «0,04L» / «1L» from the menu: a shot or a bottle of the same name. */
+    portion?: string | null;
     qty: number;
     comment: string | null;
     priceCzk: number;
@@ -429,6 +441,7 @@ export type StationTicket = {
     id: string;
     name: string;
     nameCs?: string | null;
+    portion?: string | null;
     qty: number;
     comment: string | null;
     reason: string | null;
@@ -606,6 +619,7 @@ export type StaffActiveTableDetails = {
     orderItemId: string;
     menuItemId: number;
     name: string;
+    portion?: string | null;
     qty: number;
     unitPriceCzk: number;
     totalCzk: number;
@@ -784,7 +798,7 @@ export async function getActiveTableDetails(
               guests: r.data.guests ?? [],
               people: r.data.people ?? [],
               orders: r.data.orders,
-              payableItems: r.data.payableItems,
+              payableItems: (r.data.payableItems ?? []).map(withPortion),
               billTotalCzk: r.data.billTotalCzk,
               activeCalls: r.data.activeCalls,
               pendingPayment: r.data.pendingPayment,

@@ -12,7 +12,7 @@ import { requireUser } from "../../middleware/auth/requireUser";
 import { summarizeLoyalty } from "../../utils/loyalty";
 import { isOrderRequestMessage, ORDER_REQUEST_MARKER } from "../orders/orderRequest";
 import { latestLegacyPaymentCutoff, paidQtyByOrderItemId, parsePaymentItemsJson } from "../payments/paymentAllocation";
-import { expireGuestSessionIfInactiveAfterPayment } from "./sessionExpiry";
+import { expireGuestSessionIfInactiveAfterPayment, getGuestSessionClosureState } from "./sessionExpiry";
 import {
   buildInternalTableCode,
   normalizeVenueSlug,
@@ -229,19 +229,31 @@ async function resolveUserFromCookie(req: any) {
   }
 }
 
+/**
+ * A guest leaves a table (scans another table's QR). Their session there ends
+ * only when nothing is owed at that table — the rule staff close a table by.
+ * Otherwise it stays open and the table keeps showing as busy with its bill
+ * until it is settled. Ending it anyway made the table look free with unpaid
+ * lines on it, and the next guests' first order pulled those lines into their
+ * bill (a staff order appends to the table's open order).
+ */
+async function endSessionIfSettled(sessionId: string) {
+  const closure = await getGuestSessionClosureState(sessionId);
+  if ("missing" in closure || "ended" in closure || !closure.eligible) return false;
+  const ended = await prisma.guestSession.updateMany({
+    where: { id: sessionId, endedAt: null },
+    data: { endedAt: new Date() },
+  });
+  return ended.count > 0;
+}
+
 async function closePreviousSessionFromCookie(req: any) {
   const gsid = (req.cookies?.gsid as string | undefined) ?? undefined;
   if (!gsid) return;
 
   try {
     const payload = jwt.verify(gsid, env.JWT_GUEST_SESSION_SECRET) as { sessionId: string };
-    await prisma.guestSession.updateMany({
-      where: {
-        id: payload.sessionId,
-        endedAt: null,
-      },
-      data: { endedAt: new Date() },
-    });
+    await endSessionIfSettled(payload.sessionId);
   } catch {
     // ignore stale cookie
   }
@@ -1118,21 +1130,15 @@ guestRouter.post(
     const session = req.guestSession!;
     const now = new Date();
 
-    await prisma.guestSession.updateMany({
-      where: {
-        id: session.id,
-        endedAt: null,
-      },
-      data: {
-        endedAt: now,
-      },
-    });
+    // The phone leaves the table; the table itself frees only once settled.
+    const ended = await endSessionIfSettled(session.id);
 
     clearCookie(res, "gsid");
 
     res.json({
       ok: true,
       leftAt: now,
+      ended,
     });
   })
 );

@@ -3,6 +3,7 @@ import { prisma } from "../../db/prisma";
 import { env } from "../../config/env";
 import { publicVenueSlug } from "../../config/venues";
 import { HttpError } from "../../utils/httpError";
+import { portionOf } from "../../utils/portion";
 import { emitGuestEvent } from "../guest/guestEvents";
 import { notifyGuestsOrderItemCancelled, notifyGuestsOrderStatus } from "../guest/guestPush.service";
 import { paidQtyByOrderItemId, parsePaymentItemsJson } from "../payments/paymentAllocation";
@@ -231,7 +232,7 @@ const ticketSelect = {
       priceCzk: true,
       readyAt: true,
       servedAt: true,
-      menuItem: { select: { id: true, name: true, nameCs: true } },
+      menuItem: { select: { id: true, name: true, nameCs: true, description: true } },
     },
   },
   cancellations: {
@@ -243,7 +244,7 @@ const ticketSelect = {
       comment: true,
       reason: true,
       createdAt: true,
-      menuItem: { select: { nameCs: true } },
+      menuItem: { select: { nameCs: true, description: true } },
     },
   },
 } satisfies Prisma.StationTicketSelect;
@@ -274,6 +275,8 @@ function toTicketView(ticket: TicketRow) {
       name: item.menuItem.name,
       // The kitchen reads the menu in Czech.
       nameCs: item.menuItem.nameCs,
+      // «0,04L» / «1L»: the bar must see a shot from a bottle.
+      portion: portionOf(item.menuItem.description),
       qty: item.qty,
       comment: item.comment,
       priceCzk: item.priceCzk,
@@ -281,7 +284,11 @@ function toTicketView(ticket: TicketRow) {
       readyAt: item.readyAt,
       servedAt: item.servedAt,
     })),
-    cancellations: ticket.cancellations.map(({ menuItem, ...line }) => ({ ...line, nameCs: menuItem.nameCs })),
+    cancellations: ticket.cancellations.map(({ menuItem, ...line }) => ({
+      ...line,
+      nameCs: menuItem.nameCs,
+      portion: portionOf(menuItem.description),
+    })),
   };
 }
 
@@ -796,12 +803,15 @@ export async function setTicketEta(params: {
 /* ------------------------------------------------------------------------ */
 
 function linesSummary(
-  items: Array<{ qty: number; menuItem: { name: string; nameCs?: string | null } }>,
+  items: Array<{ qty: number; menuItem: { name: string; nameCs?: string | null; description?: string | null } }>,
   max = 140,
   czech = false
 ) {
   const text = items
-    .map((item) => `${(czech && item.menuItem.nameCs) || item.menuItem.name} ×${item.qty}`)
+    .map((item) => {
+      const portion = portionOf(item.menuItem.description);
+      return `${(czech && item.menuItem.nameCs) || item.menuItem.name}${portion ? ` ${portion}` : ""} ×${item.qty}`;
+    })
     .join(", ");
   return text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`;
 }

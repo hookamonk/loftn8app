@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { api } from "@/lib/api";
 import { consumeAnonBypassAuthOnce } from "@/lib/guestFlow";
@@ -24,8 +24,15 @@ export default function BranchTableEntryPage() {
   const { setTableCode, restoreSession } = useSession();
   const { isCz } = useI18n();
   const [err, setErr] = useState<string | null>(null);
+  // One table, one start: this effect re-runs on every session-provider render,
+  // and two POSTs racing without a cookie opened two sessions on one table.
+  const startedFor = useRef<string | null>(null);
 
   useEffect(() => {
+    const key = `${params.branchSlug}|${params.tableSlug}`;
+    if (startedFor.current === key) return;
+    startedFor.current = key;
+
     const run = async () => {
       try {
         await refreshVenueCatalog();
@@ -70,13 +77,14 @@ export default function BranchTableEntryPage() {
         }
 
         router.replace("/auth");
-      } catch (e: any) {
-        setErr(e?.message ?? (isCz ? "Nepodařilo se otevřít stůl" : "Failed to create session"));
+      } catch (e: unknown) {
+        startedFor.current = null;
+        setErr(e instanceof Error && e.message ? e.message : isCz ? "Nepodařilo se otevřít stůl" : "Failed to create session");
       }
     };
 
     void run();
-  }, [params.branchSlug, params.tableSlug, restoreSession, router, searchParams, setTableCode]);
+  }, [params.branchSlug, params.tableSlug, isCz, restoreSession, router, searchParams, setTableCode]);
 
   return (
     <main className="mx-auto max-w-md px-4 pb-28 pt-5">

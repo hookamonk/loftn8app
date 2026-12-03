@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { api } from "@/lib/api";
 import { consumeAnonBypassAuthOnce } from "@/lib/guestFlow";
@@ -45,6 +45,10 @@ export default function TableEntry() {
   // A link without the venue on a phone that has never chosen one: ask, never guess.
   const [askVenue, setAskVenue] = useState(false);
   const [pickedVenue, setPickedVenue] = useState<VenueSlug | null>(null);
+  // One table, one start. The session provider hands out fresh functions on
+  // every render, so this effect re-runs while the table opens; without the
+  // guard each re-run POSTed /guest/session again (~6 per scan).
+  const startedFor = useRef<string | null>(null);
 
   useEffect(() => {
     const run = async () => {
@@ -61,6 +65,9 @@ export default function TableEntry() {
           return;
         }
         setAskVenue(false);
+        const key = `${venueSlug}|${tableCode}`;
+        if (startedFor.current === key) return;
+        startedFor.current = key;
         if (getStoredVenueSlug() !== venueSlug) {
           setVenueSlug(venueSlug);
         }
@@ -95,13 +102,14 @@ export default function TableEntry() {
         }
 
         router.replace("/auth");
-      } catch (e: any) {
-        setErr(e?.message ?? (isCz ? "Nepodařilo se otevřít stůl" : "Failed to create session"));
+      } catch (e: unknown) {
+        startedFor.current = null;
+        setErr(e instanceof Error && e.message ? e.message : isCz ? "Nepodařilo se otevřít stůl" : "Failed to create session");
       }
     };
 
     void run();
-  }, [params.tableCode, pickedVenue, restoreSession, router, searchParams, setTableCode]);
+  }, [params.tableCode, pickedVenue, isCz, restoreSession, router, searchParams, setTableCode]);
 
   if (askVenue) {
     return (

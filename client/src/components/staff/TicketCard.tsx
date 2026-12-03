@@ -180,6 +180,7 @@ export function TicketCard({
             <div className={`min-w-0 ${cancelled ? "line-through" : ""} ${byReadiness && line.readyAt && !deliverOnly ? "opacity-55" : ""}`}>
               <div className="text-white">
                 <span className="font-bold tabular-nums">{line.qty} ×</span> {dish(line)}
+                {line.portion ? <span className="font-semibold text-white/60"> · {line.portion}</span> : null}
               </div>
               {line.comment ? (
                 <div className={`${lg ? "text-base" : "text-xs"} font-medium text-amber-200`}>{line.comment}</div>
@@ -226,6 +227,7 @@ export function TicketCard({
           <div key={line.id} className="text-red-200/80">
             <span className="line-through">
               {line.qty} × {dish(line)}
+              {line.portion ? ` · ${line.portion}` : ""}
             </span>
             <span className={`${lg ? "text-sm" : "text-[11px]"} font-semibold`}>
               {" "}

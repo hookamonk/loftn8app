@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "@/lib/api";
 import { createTableOrder } from "@/lib/staffApi";
 import { getStaffVenueSlug } from "@/lib/venue";
@@ -8,6 +8,7 @@ import { useStaffSession } from "@/providers/staffSession";
 import { useToast } from "@/providers/toast";
 import { useEscapeToClose } from "@/lib/useModalA11y";
 import { orderSectionsForRole } from "@/lib/staffRoles";
+import { portionOf } from "@/lib/portion";
 import type { MenuCategory, MenuItem, MenuResponse, MenuSection } from "@/types";
 
 /**
@@ -15,13 +16,24 @@ import type { MenuCategory, MenuItem, MenuResponse, MenuSection } from "@/types"
  * IN PLACE (over the current tab) instead of navigating away, so the waiter
  * never loses the queue they came from and never has to find their way back.
  *
+ * Built for speed: the first category is open right away, the others are one
+ * tap away in the row above; dishes are compact tiles two per row, one tap on
+ * a tile adds it (a «−» appears on it). Search shows tiles from every section. The order sits in one line at the bottom — tap it for the list,
+ * quantities and comments (for a hookah: flavour and strength).
+ *
  * On save every line goes straight to its station: food → kitchen, drinks and
- * hookahs → bar. A line may carry a comment for the station (for a hookah:
- * flavour and strength) — optional. Two dishes or more for the kitchen: the
- * waiter says how they go out — «По готовности» (each when ready) or «Всё вместе».
+ * hookahs → bar. Two dishes or more for the kitchen: the waiter says how they
+ * go out — «По готовности» (each when ready) or «Всё вместе».
  */
 
-type DraftItem = { menuItemId: number; name: string; priceCzk: number; qty: number; comment: string };
+type DraftItem = {
+  menuItemId: number;
+  name: string;
+  portion: string | null;
+  priceCzk: number;
+  qty: number;
+  comment: string;
+};
 
 const SECTION_LABEL: Record<MenuSection, string> = {
   DISHES: "Еда",
@@ -61,24 +73,91 @@ function Pill({
   );
 }
 
-function Qty({ qty, onMinus, onPlus }: { qty: number; onMinus: () => void; onPlus: () => void }) {
+function tapFeedback() {
+  try {
+    if (typeof navigator !== "undefined" && "vibrate" in navigator) navigator.vibrate(8);
+  } catch {
+    // vibration is a nicety only
+  }
+}
+
+function ItemTile({
+  item,
+  qty,
+  hint,
+  onAdd,
+  onMinus,
+}: {
+  item: MenuItem;
+  qty: number;
+  hint?: string | null;
+  onAdd: () => void;
+  onMinus: () => void;
+}) {
+  const portion = portionOf(item.description);
   return (
-    <div className="flex h-11 w-[124px] items-center justify-between rounded-2xl border border-white/10 bg-black/30 px-1.5">
+    <div
+      className={[
+        "relative flex min-h-[50px] flex-col rounded-lg border px-2 py-1 transition",
+        qty > 0 ? "border-emerald-400/50 bg-emerald-500/[0.13]" : "border-white/10 bg-white/[0.045]",
+      ].join(" ")}
+    >
+      {/* The whole tile adds one more. */}
       <button
         type="button"
-        aria-label="Убрать"
-        className="grid h-9 w-9 place-items-center rounded-xl border border-white/10 bg-white/5 text-lg text-white active:bg-white/15"
-        onClick={onMinus}
-      >
+        aria-label={`Добавить: ${item.name}`}
+        onClick={onAdd}
+        className="absolute inset-0 rounded-lg active:bg-white/[0.07]"
+      />
+      {hint ? (
+        <div className="pointer-events-none truncate text-[8.5px] font-semibold uppercase tracking-wide text-white/35">
+          {hint}
+        </div>
+      ) : null}
+      <div className="pointer-events-none line-clamp-3 text-[11px] font-semibold leading-[13px] text-white">
+        {item.name}
+      </div>
+      {/* Price, and once added the «− 2 +» counter. The row is the same height
+          either way, so a tile never jumps under the finger. */}
+      <div className="mt-auto flex h-6 items-center justify-between gap-1 pt-0.5">
+        <div className="pointer-events-none min-w-0 truncate text-[10.5px] font-medium text-white/55">
+          {item.priceCzk} Kč
+          {portion ? <span className="text-white/35"> · {portion}</span> : null}
+        </div>
+        {qty > 0 ? (
+          <div className="relative flex h-6 shrink-0 items-center overflow-hidden rounded-md border border-emerald-400/50 bg-black/55">
+            <button
+              type="button"
+              aria-label={`Убрать: ${item.name}`}
+              onClick={onMinus}
+              className="grid h-6 w-7 place-items-center text-[15px] leading-none text-white active:bg-white/20"
+            >
+              −
+            </button>
+            <span className="min-w-[16px] text-center text-[12px] font-bold tabular-nums text-emerald-300">{qty}</span>
+            <button
+              type="button"
+              aria-label={`Ещё: ${item.name}`}
+              onClick={onAdd}
+              className="grid h-6 w-7 place-items-center text-[15px] leading-none text-white active:bg-white/20"
+            >
+              +
+            </button>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function SmallQty({ qty, onMinus, onPlus }: { qty: number; onMinus: () => void; onPlus: () => void }) {
+  return (
+    <div className="flex h-8 shrink-0 items-center rounded-lg border border-white/10 bg-black/30">
+      <button type="button" aria-label="Убрать" onClick={onMinus} className="grid h-8 w-8 place-items-center text-base text-white active:bg-white/10">
         −
       </button>
-      <span className="w-8 text-center text-sm font-semibold text-white">{qty}</span>
-      <button
-        type="button"
-        aria-label="Добавить"
-        className="grid h-9 w-9 place-items-center rounded-xl border border-white/10 bg-white/5 text-lg text-white active:bg-white/15"
-        onClick={onPlus}
-      >
+      <span className="w-6 text-center text-[13px] font-semibold text-white">{qty}</span>
+      <button type="button" aria-label="Добавить" onClick={onPlus} className="grid h-8 w-8 place-items-center text-base text-white active:bg-white/10">
         +
       </button>
     </div>
@@ -104,7 +183,9 @@ export function OrderComposer({
 }) {
   const { staff } = useStaffSession();
   const { push } = useToast();
-  useEscapeToClose(open, onClose);
+  const [listOpen, setListOpen] = useState(false);
+  useEscapeToClose(open && !listOpen, onClose);
+  useEscapeToClose(open && listOpen, () => setListOpen(false));
 
   const [menu, setMenu] = useState<MenuResponse | null>(null);
   const [items, setItems] = useState<DraftItem[]>([]);
@@ -113,12 +194,16 @@ export function OrderComposer({
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   // Fresh draft every time the sheet opens.
   useEffect(() => {
     if (!open) return;
     setItems([]);
     setSearch("");
+    setCatId(null);
+    setListOpen(false);
   }, [open, tableId]);
 
   useEffect(() => {
@@ -182,6 +267,7 @@ export function OrderComposer({
 
   const sectionCats = useMemo(() => categories.filter((c) => c.section === section), [categories, section]);
 
+  // The first category of the section is open right away.
   useEffect(() => {
     if (!sectionCats.length) {
       setCatId(null);
@@ -192,17 +278,24 @@ export function OrderComposer({
   }, [sectionCats, catId]);
 
   const activeCat = sectionCats.find((c) => c.id === catId) ?? sectionCats[0] ?? null;
+  const query = search.trim().toLowerCase();
 
-  const visibleItems = useMemo(() => {
-    const query = search.trim().toLowerCase();
-    const source = query ? categories : activeCat ? [activeCat] : [];
-    const flat = source.flatMap((c) => c.items.map((i) => ({ ...i, categoryName: c.name, section: c.section })));
-    if (!query) return flat;
-    return flat.filter((i) =>
-      // Czech names too: «česnek», «vejce» find what the kitchen calls them.
-      `${i.name} ${i.nameCs ?? ""} ${i.description ?? ""} ${i.categoryName}`.toLowerCase().includes(query)
+  const searchResults = useMemo(() => {
+    if (!query) return [];
+    return categories.flatMap((c) =>
+      c.items
+        .filter((i) =>
+          // Czech names too: «česnek», «vejce» find what the kitchen calls them.
+          `${i.name} ${i.nameCs ?? ""} ${i.description ?? ""} ${c.name}`.toLowerCase().includes(query)
+        )
+        .map((i) => ({ item: i, hint: splitCatName(c.name).sub ?? splitCatName(c.name).group }))
     );
-  }, [categories, activeCat, search]);
+  }, [categories, query]);
+
+  // Every new list starts at the top.
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: 0 });
+  }, [section, catId, query]);
 
   const draftById = useMemo(() => new Map(items.map((i) => [i.menuItemId, i])), [items]);
   const totalQty = items.reduce((sum, i) => sum + i.qty, 0);
@@ -214,12 +307,24 @@ export function OrderComposer({
     }
     return map;
   }, [menu]);
+  const sectionById = useMemo(() => {
+    const map = new Map<number, MenuSection>();
+    for (const category of menu?.categories ?? []) {
+      for (const item of category.items) map.set(item.id, category.section);
+    }
+    return map;
+  }, [menu]);
   const kitchenLines = items.filter((i) => stationById.get(i.menuItemId) === "DISHES").length;
   // Two dishes or more for the kitchen: how they go out.
   const askServeMode = kitchenLines >= 2;
   const totalCzk = items.reduce((sum, i) => sum + i.priceCzk * i.qty, 0);
 
-  const add = (item: MenuItem) =>
+  useEffect(() => {
+    if (listOpen && items.length === 0) setListOpen(false);
+  }, [listOpen, items.length]);
+
+  const add = (item: MenuItem) => {
+    tapFeedback();
     setItems((current) => {
       const index = current.findIndex((entry) => entry.menuItemId === item.id);
       if (index >= 0) {
@@ -227,8 +332,19 @@ export function OrderComposer({
         next[index] = { ...next[index], qty: next[index].qty + 1 };
         return next;
       }
-      return [...current, { menuItemId: item.id, name: item.name, priceCzk: item.priceCzk, qty: 1, comment: "" }];
+      return [
+        ...current,
+        {
+          menuItemId: item.id,
+          name: item.name,
+          portion: portionOf(item.description),
+          priceCzk: item.priceCzk,
+          qty: 1,
+          comment: "",
+        },
+      ];
     });
+  };
 
   const setLineComment = (menuItemId: number, comment: string) =>
     setItems((current) => current.map((i) => (i.menuItemId === menuItemId ? { ...i, comment } : i)));
@@ -240,8 +356,22 @@ export function OrderComposer({
         .filter((i) => i.qty > 0)
     );
 
+  const addById = (menuItemId: number) => {
+    const line = draftById.get(menuItemId);
+    if (!line) return;
+    setItems((current) => current.map((i) => (i.menuItemId === menuItemId ? { ...i, qty: i.qty + 1 } : i)));
+  };
+
+  const chooseSection = (next: MenuSection) => {
+    setSection(next);
+    setCatId(null);
+  };
+
   const save = async (serveMode?: "readiness" | "together") => {
-    if (!items.length || saving) return;
+    // A ref, not the state: two taps that land before the re-render would both
+    // still see saving=false and send the order twice.
+    if (!items.length || savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
 
     const result = await createTableOrder({
@@ -254,15 +384,17 @@ export function OrderComposer({
         qty: i.qty,
         comment: i.comment.trim() || undefined,
       })),
+    }).finally(() => {
+      savingRef.current = false;
+      setSaving(false);
     });
-
-    setSaving(false);
 
     if (!result.ok) {
       push({ kind: "error", title: "Не сохранилось", message: result.error });
       return;
     }
 
+    setListOpen(false);
     push({
       kind: "success",
       title: "Заказ отправлен",
@@ -275,41 +407,96 @@ export function OrderComposer({
 
   if (!open) return null;
 
+  const tile = (item: MenuItem, hint?: string | null) => (
+    <ItemTile
+      key={item.id}
+      item={item}
+      hint={hint}
+      qty={draftById.get(item.id)?.qty ?? 0}
+      onAdd={() => add(item)}
+      onMinus={() => remove(item.id)}
+    />
+  );
+
+  const sendButtons = askServeMode ? (
+    <>
+      <div className="mb-1 text-[11px] font-semibold text-white/50">Кухня отдаёт:</div>
+      <div className="grid grid-cols-2 gap-1.5">
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => void save("readiness")}
+          className="h-12 rounded-xl bg-white text-[15px] font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
+        >
+          {saving ? "…" : "По готовности"}
+        </button>
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => void save("together")}
+          className="h-12 rounded-xl bg-white text-[15px] font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
+        >
+          {saving ? "…" : "Всё вместе"}
+        </button>
+      </div>
+    </>
+  ) : (
+    <button
+      type="button"
+      disabled={!items.length || saving}
+      onClick={() => void save()}
+      className="h-12 w-full rounded-xl bg-white text-[15px] font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
+    >
+      {saving ? "Отправляем…" : "Отправить заказ"}
+    </button>
+  );
+
   return (
     <div className="fixed inset-0 z-[90] flex flex-col bg-[#07070a]" role="dialog" aria-modal="true">
-      {/* Header */}
-      <div className="staff-safe-top border-b border-white/10 bg-[#0c0c11] px-4 pb-3">
+      {/* Header: table, search, sections */}
+      <div className="staff-safe-top border-b border-white/10 bg-[#0c0c11] px-3 pb-2">
         <div className="mx-auto flex max-w-md items-center justify-between gap-3">
-          <div className="min-w-0">
-            <div className="text-[11px] tracking-[0.24em] text-white/45">ЗАКАЗ</div>
-            <div className="mt-1 truncate text-lg font-semibold text-white">Стол {tableCode}</div>
+          <div className="truncate text-[15px] font-semibold text-white">
+            <span className="text-white/45">Заказ · </span>Стол {tableCode}
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="shrink-0 rounded-2xl border border-white/10 bg-white/5 px-4 py-2.5 text-sm font-semibold text-white/80"
+            className="h-8 shrink-0 rounded-lg border border-white/10 bg-white/5 px-3 text-[12px] font-semibold text-white/80"
           >
             Закрыть
           </button>
         </div>
 
-        <div className="mx-auto mt-3 max-w-md space-y-2">
-          <input
-            className="w-full rounded-2xl border border-white/10 bg-black/40 px-4 py-3 text-sm text-white outline-none placeholder:text-white/35 focus:border-white/25"
-            placeholder="Поиск по меню…"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
+        <div className="mx-auto mt-2 max-w-md space-y-1.5">
+          <div className="relative">
+            <input
+              className="h-9 w-full rounded-xl border border-white/10 bg-black/40 pl-3 pr-9 text-[13px] text-white outline-none placeholder:text-white/35 focus:border-white/25"
+              placeholder="Поиск по меню…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            {search ? (
+              <button
+                type="button"
+                aria-label="Очистить поиск"
+                onClick={() => setSearch("")}
+                className="absolute right-1 top-1 grid h-7 w-7 place-items-center rounded-lg text-base text-white/60 active:bg-white/10"
+              >
+                ×
+              </button>
+            ) : null}
+          </div>
 
-          {!search && sections.length > 1 ? (
-            <div className="flex gap-1 rounded-2xl border border-white/10 bg-black/30 p-1">
+          {!query && sections.length > 1 ? (
+            <div className="flex gap-1 rounded-xl border border-white/10 bg-black/30 p-0.5">
               {sections.map((s) => (
                 <button
                   key={s}
                   type="button"
-                  onClick={() => setSection(s)}
+                  onClick={() => chooseSection(s)}
                   className={[
-                    "h-9 flex-1 rounded-xl text-xs font-semibold transition",
+                    "h-8 flex-1 rounded-lg text-[12px] font-semibold transition",
                     s === section ? "bg-white text-black" : "text-white/65",
                   ].join(" ")}
                 >
@@ -319,7 +506,7 @@ export function OrderComposer({
             </div>
           ) : null}
 
-          {!search && sectionCats.length > 1 ? (
+          {!query && sectionCats.length > 1 ? (
             <div className="flex gap-2 overflow-x-auto pb-0.5 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               {sectionCats.map((c) => {
                 const { group, sub } = splitCatName(c.name);
@@ -334,99 +521,102 @@ export function OrderComposer({
         </div>
       </div>
 
-      {/* Menu list */}
-      <div className="flex-1 overflow-y-auto px-4 py-4">
-        <div className="mx-auto max-w-md space-y-2">
-          {loading && !menu ? <div className="text-sm text-white/55">Загружаем меню…</div> : null}
+      {/* Tiles */}
+      <div ref={scrollRef} className="flex-1 overflow-y-auto px-3 py-2.5">
+        <div className="mx-auto max-w-md">
+          {loading && !menu ? <div className="text-[13px] text-white/55">Загружаем меню…</div> : null}
 
-          {visibleItems.map((item) => {
-            const draft = draftById.get(item.id);
-            const qty = draft?.qty ?? 0;
-            return (
-              <div
-                key={item.id}
-                className={[
-                  "rounded-2xl border p-3 transition",
-                  qty > 0 ? "border-emerald-400/30 bg-emerald-500/10" : "border-white/10 bg-white/[0.04]",
-                ].join(" ")}
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold text-white">{item.name}</div>
-                    {item.description ? (
-                      <div className="mt-0.5 line-clamp-2 text-[11px] leading-4 text-white/50">
-                        {item.description}
-                      </div>
-                    ) : null}
-                    <div className="mt-1 text-sm font-semibold text-white/85">{item.priceCzk} Kč</div>
-                  </div>
-                  <Qty qty={qty} onMinus={() => remove(item.id)} onPlus={() => add(item)} />
-                </div>
-                {draft ? (
-                  <input
-                    className="mt-2 h-10 w-full rounded-xl border border-white/10 bg-black/30 px-3 text-sm text-white outline-none placeholder:text-white/35 focus:border-white/25"
-                    placeholder={item.section === "HOOKAH" ? "Вкус, крепость (необязательно)" : "Комментарий (необязательно)"}
-                    value={draft.comment}
-                    maxLength={300}
-                    onChange={(e) => setLineComment(item.id, e.target.value)}
-                  />
-                ) : null}
-              </div>
-            );
-          })}
+          {query ? (
+            // Search: matching dishes from every section.
+            <div className="grid grid-cols-2 gap-1">{searchResults.map(({ item, hint }) => tile(item, hint))}</div>
+          ) : activeCat ? (
+            // The dishes of the category, two per row.
+            <div className="grid grid-cols-2 gap-1">{activeCat.items.map((i) => tile(i))}</div>
+          ) : null}
 
-          {!loading && visibleItems.length === 0 ? (
-            <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-4 text-sm text-white/60">
+          {!loading && query && searchResults.length === 0 ? (
+            <div className="rounded-xl border border-white/10 bg-white/[0.04] p-3 text-[13px] text-white/60">
               Ничего не найдено.
             </div>
           ) : null}
-
         </div>
       </div>
 
-      {/* Sticky save bar */}
-      <div className="staff-safe-bottom border-t border-white/10 bg-[#0c0c11] px-4 pt-3">
+      {/* The order in one line + send */}
+      <div className="staff-safe-bottom border-t border-white/10 bg-[#0c0c11] px-3 pt-2">
         <div className="mx-auto max-w-md">
-          <div className="mb-2 flex items-center justify-between text-sm">
-            <span className="text-white/55">
-              {totalQty > 0 ? `Позиций: ${totalQty}` : "Выберите позиции"}
+          <button
+            type="button"
+            disabled={!items.length}
+            onClick={() => setListOpen(true)}
+            className="mb-2 flex w-full items-center justify-between gap-3 rounded-lg py-0.5 text-left"
+          >
+            <span className="text-[12.5px] text-white/55">
+              {totalQty > 0 ? (
+                <>
+                  Заказ · <span className="font-semibold text-white">{totalQty} поз.</span>
+                  <span className="text-white/40"> · список и комментарии ▴</span>
+                </>
+              ) : (
+                "Нажмите на позицию — она добавится"
+              )}
             </span>
-            <span className="text-lg font-bold text-white">{totalCzk} Kč</span>
-          </div>
-          {askServeMode ? (
-            <>
-              <div className="mb-1.5 text-xs font-semibold text-white/55">Кухня отдаёт:</div>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => void save("readiness")}
-                  className="h-14 rounded-2xl bg-white text-base font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
-                >
-                  {saving ? "…" : "По готовности"}
-                </button>
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => void save("together")}
-                  className="h-14 rounded-2xl bg-white text-base font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
-                >
-                  {saving ? "…" : "Всё вместе"}
-                </button>
-              </div>
-            </>
-          ) : (
-            <button
-              type="button"
-              disabled={!items.length || saving}
-              onClick={() => void save()}
-              className="h-14 w-full rounded-2xl bg-white text-base font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
-            >
-              {saving ? "Отправляем…" : "Отправить заказ"}
-            </button>
-          )}
+            <span className="shrink-0 text-[16px] font-bold text-white">{totalCzk} Kč</span>
+          </button>
+          {sendButtons}
         </div>
       </div>
+
+      {/* The order: quantities and comments */}
+      {listOpen ? (
+        <div className="fixed inset-0 z-[95] flex items-end justify-center" role="dialog" aria-modal="true">
+          <button type="button" aria-label="Закрыть" className="absolute inset-0 bg-black/60" onClick={() => setListOpen(false)} />
+          <div className="relative flex max-h-[80dvh] w-full max-w-md flex-col rounded-t-2xl border border-white/10 bg-[#0c0c11] staff-sheet-bottom">
+            <div className="flex items-center justify-between gap-3 px-3 pb-2 pt-3">
+              <div className="text-[15px] font-semibold text-white">
+                Заказ · Стол {tableCode} <span className="text-white/45">· {totalCzk} Kč</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setListOpen(false)}
+                className="h-8 shrink-0 rounded-lg border border-white/10 bg-white/5 px-3 text-[12px] font-semibold text-white/80"
+              >
+                Готово
+              </button>
+            </div>
+            <div className="flex-1 space-y-1.5 overflow-y-auto px-3 pb-2">
+              {items.map((line) => (
+                <div key={line.menuItemId} className="rounded-xl border border-white/10 bg-white/[0.04] p-2">
+                  <div className="flex items-center gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="line-clamp-2 text-[12.5px] font-semibold leading-[15px] text-white">
+                        {line.name}
+                        {line.portion ? <span className="font-medium text-white/45"> · {line.portion}</span> : null}
+                      </div>
+                      <div className="mt-0.5 text-[11.5px] text-white/50">
+                        {line.priceCzk} Kč × {line.qty} = {line.priceCzk * line.qty} Kč
+                      </div>
+                    </div>
+                    <SmallQty qty={line.qty} onMinus={() => remove(line.menuItemId)} onPlus={() => addById(line.menuItemId)} />
+                  </div>
+                  <input
+                    className="mt-1.5 h-8 w-full rounded-lg border border-white/10 bg-black/30 px-2.5 text-[12.5px] text-white outline-none placeholder:text-white/30 focus:border-white/25"
+                    placeholder={
+                      sectionById.get(line.menuItemId) === "HOOKAH"
+                        ? "Вкус, крепость (необязательно)"
+                        : "Комментарий (необязательно)"
+                    }
+                    value={line.comment}
+                    maxLength={300}
+                    onChange={(e) => setLineComment(line.menuItemId, e.target.value)}
+                  />
+                </div>
+              ))}
+            </div>
+            <div className="border-t border-white/10 px-3 pt-2">{sendButtons}</div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

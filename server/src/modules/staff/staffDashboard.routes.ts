@@ -44,6 +44,7 @@ import {
   ticketSectionsForRole,
 } from "./roles";
 import { toPublicTable } from "./tableView";
+import { portionOf } from "../../utils/portion";
 import { staffCallMessage } from "../calls/hookahReasons";
 import {
   announceOrderStatus,
@@ -257,6 +258,8 @@ type PayableTableItem = {
   orderItemId: string;
   menuItemId: number;
   name: string;
+  /** «0,5L» / «0,33L»: the same drink in two sizes under one name. */
+  portion: string | null;
   qty: number;
   unitPriceCzk: number;
   totalCzk: number;
@@ -273,7 +276,7 @@ function buildPayableTableItems(params: {
       qty: number;
       priceCzk: number;
       comment: string | null;
-      menuItem: { id: number; name: string };
+      menuItem: { id: number; name: string; description?: string | null };
     }>;
   }>;
   payments: Array<{
@@ -309,6 +312,7 @@ function buildPayableTableItems(params: {
             orderItemId: item.id,
             menuItemId: item.menuItem.id,
             name: item.menuItem.name,
+            portion: portionOf(item.menuItem.description),
             qty: remainingQty,
             unitPriceCzk: item.priceCzk,
             totalCzk: remainingQty * item.priceCzk,
@@ -1116,12 +1120,12 @@ staffDashboardRouter.get(
                   menuItem: { category: { section: { in: sections } } },
                 },
                 include: {
-                  menuItem: { select: { id: true, name: true } },
+                  menuItem: { select: { id: true, name: true, description: true } },
                 },
               }
             : {
                 include: {
-                  menuItem: { select: { id: true, name: true } },
+                  menuItem: { select: { id: true, name: true, description: true } },
                 },
               },
         },
@@ -1403,7 +1407,7 @@ staffDashboardRouter.post(
                 priceCzk: true,
                 comment: true,
                 menuItem: {
-                  select: { id: true, name: true },
+                  select: { id: true, name: true, description: true },
                 },
               },
             },
@@ -1606,7 +1610,7 @@ staffDashboardRouter.get(
     const menuItems = allIds.size
       ? await prisma.menuItem.findMany({
           where: { id: { in: Array.from(allIds) } },
-          select: { id: true, name: true, priceCzk: true },
+          select: { id: true, name: true, priceCzk: true, description: true },
         })
       : [];
     const itemById = new Map(menuItems.map((m) => [m.id, m]));
@@ -1617,7 +1621,7 @@ staffDashboardRouter.get(
               const mi = itemById.get(Number(it?.menuItemId));
               const qty = Number(it?.qty);
               if (!mi || !Number.isFinite(qty) || qty <= 0) return null;
-              return { menuItemId: mi.id, name: mi.name, qty, priceCzk: mi.priceCzk };
+              return { menuItemId: mi.id, name: mi.name, portion: portionOf(mi.description), qty, priceCzk: mi.priceCzk };
             })
             .filter(Boolean)
         : [];
