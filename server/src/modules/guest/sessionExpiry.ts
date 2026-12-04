@@ -32,6 +32,15 @@ function shouldSkipExpiryCheck(sessionId: string): boolean {
   return false;
 }
 
+/** When a confirmed payment was confirmed (older rows may lack confirmedAt). */
+export function paymentConfirmedAt(payment: {
+  createdAt: Date;
+  confirmedAt?: Date | null;
+  confirmation?: { createdAt?: Date | null } | null;
+}) {
+  return new Date(payment.confirmedAt ?? payment.confirmation?.createdAt ?? payment.createdAt);
+}
+
 type SessionSnapshot = {
   id: string;
   endedAt: Date | null;
@@ -196,6 +205,12 @@ export async function getGuestSessionClosureState(
   );
 
   const hasConfirmedPayment = confirmedPayments.length > 0;
+  // A bill paid before this guest sat down belongs to an earlier party at the
+  // table (same shift). It must not count as THIS guest having paid — that ended
+  // a new guest's session minutes after the scan, and the table looked free.
+  const paidDuringVisit = confirmedPayments.some(
+    (payment) => paymentConfirmedAt(payment).getTime() >= baseStartedAt.getTime()
+  );
   const unpaidQty = remainingUnpaidQty({
     orders,
     payments: confirmedPayments,
@@ -210,11 +225,12 @@ export async function getGuestSessionClosureState(
   // function "the guest paid everything" and "the guest has not ordered yet"
   // both look like an empty balance, so without this check a guest who is
   // simply reading the menu would be thrown off the table after the grace
-  // period — before they ever got to call a waiter.
+  // period — before they ever got to call a waiter. The payment must also be
+  // one made during this guest's visit, not an earlier party's at the table.
   //
   // Choosing "stay" does not keep the session open forever either; it only
   // grants a longer grace to place the next order.
-  const autoEndEligible = hasConfirmedPayment && billFullyPaid;
+  const autoEndEligible = paidDuringVisit && billFullyPaid;
   const graceMs = stayOptIn ? SESSION_AUTO_END_AFTER_STAY_MS : SESSION_AUTO_END_AFTER_INACTIVITY_MS;
 
   return {

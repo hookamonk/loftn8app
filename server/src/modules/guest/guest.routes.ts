@@ -12,7 +12,7 @@ import { requireUser } from "../../middleware/auth/requireUser";
 import { summarizeLoyalty } from "../../utils/loyalty";
 import { isOrderRequestMessage, ORDER_REQUEST_MARKER } from "../orders/orderRequest";
 import { latestLegacyPaymentCutoff, paidQtyByOrderItemId, parsePaymentItemsJson } from "../payments/paymentAllocation";
-import { expireGuestSessionIfInactiveAfterPayment, getGuestSessionClosureState } from "./sessionExpiry";
+import { expireGuestSessionIfInactiveAfterPayment, getGuestSessionClosureState, paymentConfirmedAt } from "./sessionExpiry";
 import {
   buildInternalTableCode,
   normalizeVenueSlug,
@@ -1027,7 +1027,11 @@ guestRouter.get(
     // settled (nothing pending, nothing left), and they haven't opted to stay.
     const isMinePayment = (p: any) =>
       session.userId ? p.session?.userId === session.userId : p.session?.id === session.id;
-    const anyConfirmedPayment = (payments as any[]).some((p) => p.status === "CONFIRMED");
+    // Only a bill paid during THIS visit: an earlier party's payment at the
+    // table (same shift) made a new guest's phone say «paid» when they left.
+    const anyConfirmedPayment = (payments as any[]).some(
+      (p) => p.status === "CONFIRMED" && paymentConfirmedAt(p).getTime() >= new Date(session.startedAt).getTime()
+    );
     const anyPendingPayment = (payments as any[]).some((p) => p.status === "PENDING");
     const myConfirmedPayment = (payments as any[]).some(
       (p) => p.status === "CONFIRMED" && isMinePayment(p)
