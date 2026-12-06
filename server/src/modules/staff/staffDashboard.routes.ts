@@ -45,6 +45,7 @@ import {
 } from "./roles";
 import { toPublicTable } from "./tableView";
 import { portionOf } from "../../utils/portion";
+import { fitsSet, setPickKind } from "../../utils/setPicks";
 import { staffCallMessage } from "../calls/hookahReasons";
 import {
   announceOrderStatus,
@@ -458,13 +459,27 @@ const CreateTableOrderSchema = z.object({
   tableId: z.number().int().positive(),
   sessionId: z.string().min(1),
   requestId: z.string().min(1).optional(),
+  // The comment to the whole order: on top of every station card of this send.
   comment: z.string().max(500).optional(),
   items: z
     .array(
       z.object({
         menuItemId: z.number().int().positive(),
-        qty: z.number().int().min(1).max(50),
+        // Up to 999: an EXTRA at 1 Kč is punched as many times as it costs.
+        qty: z.number().int().min(1).max(999),
         comment: z.string().max(300).optional(),
+        // A sushi set: the sushi the waiter picked for it (0 Kč lines under it).
+        picks: z
+          .array(
+            z.object({
+              menuItemId: z.number().int().positive(),
+              qty: z.number().int().min(1).max(50),
+              // A comment to this sushi only («без огурца»).
+              comment: z.string().max(300).optional(),
+            })
+          )
+          .max(50)
+          .optional(),
       })
     )
     .min(1),
@@ -472,11 +487,59 @@ const CreateTableOrderSchema = z.object({
   serveMode: z.enum(["readiness", "together"]).optional(),
 });
 
+/**
+ * The picks of every sushi set in the order, checked against the menu: the
+ * line must be a set and come once (qty 1), every pick must be an active dish
+ * of the set's own category that fits the set (SUSHI MENU 1 — ura maki only…).
+ * The same dish picked twice with the same comment is one pick with the
+ * quantities added up.
+ */
+async function resolveSetPicks(
+  venueId: number,
+  lines: z.infer<typeof CreateTableOrderSchema>["items"],
+  menuById: Map<number, { id: number; name: string; description: string | null; categoryId: number }>
+) {
+  const pickIds = Array.from(new Set(lines.flatMap((line) => (line.picks ?? []).map((pick) => pick.menuItemId))));
+  if (pickIds.length === 0) return lines.map(() => [] as Array<{ menuItemId: number; qty: number; comment: string | null }>);
+
+  const pickItems = await prisma.menuItem.findMany({
+    where: { id: { in: pickIds }, isActive: true, category: { venueId } },
+    select: { id: true, name: true, categoryId: true },
+  });
+  const pickById = new Map(pickItems.map((item) => [item.id, item]));
+
+  return lines.map((line) => {
+    if (!line.picks?.length) return [];
+    const set = menuById.get(line.menuItemId)!;
+    const kind = setPickKind(set);
+    if (!kind) throw new HttpError(400, "NOT_A_SET", `${set.name} — не сет, суши к нему не добавляются`);
+    if (line.qty !== 1) throw new HttpError(400, "SET_QTY", `${set.name}: каждый сет отправляется отдельно`);
+
+    const merged = new Map<string, { menuItemId: number; qty: number; comment: string | null }>();
+    for (const pick of line.picks) {
+      const dish = pickById.get(pick.menuItemId);
+      if (!dish || dish.categoryId !== set.categoryId || !fitsSet(kind, dish)) {
+        throw new HttpError(400, "PICK_INVALID", `${dish?.name ?? "Эта позиция"} не входит в ${set.name}`);
+      }
+      const comment = pick.comment?.trim() || null;
+      const key = `${pick.menuItemId}|${comment ?? ""}`;
+      const same = merged.get(key);
+      if (same) same.qty += pick.qty;
+      else merged.set(key, { menuItemId: pick.menuItemId, qty: pick.qty, comment });
+    }
+    const picks = Array.from(merged.values());
+    if (picks.reduce((sum, pick) => sum + pick.qty, 0) > 50) {
+      throw new HttpError(400, "PICKS_TOO_MANY", `${set.name}: слишком много суши`);
+    }
+    return picks;
+  });
+}
+
 // Take a line (or part of it) off an order — manager only. The line is reduced
 // or removed so every bill stays right, the station sees it crossed out, and
 // who / what / why is kept in OrderItemCancellation. Paid lines are refused.
 const CancelOrderItemSchema = z.object({
-  qty: z.number().int().min(1).max(50).optional(),
+  qty: z.number().int().min(1).max(999).optional(),
   reason: z.string().trim().max(200).optional(),
 });
 
@@ -550,7 +613,15 @@ staffDashboardRouter.post(
           isActive: true,
           category: { venueId, section: { in: sections } },
         },
-        select: { id: true, priceCzk: true, station: true, category: { select: { section: true } } },
+        select: {
+          id: true,
+          name: true,
+          description: true,
+          categoryId: true,
+          priceCzk: true,
+          station: true,
+          category: { select: { section: true } },
+        },
       }),
     ]);
 
@@ -571,6 +642,7 @@ staffDashboardRouter.post(
     }
 
     const menuById = new Map(menuItems.map((item) => [item.id, item]));
+    const picksByLine = await resolveSetPicks(venueId, body.items, menuById);
 
     const { orderId, ticketIds, statusChange } = await prisma.$transaction(async (tx) => {
       if (session.shiftId !== shift.id) {
@@ -580,12 +652,12 @@ staffDashboardRouter.post(
         });
       }
 
+      // The order comment stays on the station cards only (not on the guests' order).
       const order = await upsertOpenTableOrder(tx, {
         tableId: body.tableId,
         sessionId: session.id,
         userId: session.userId,
         shiftId: shift.id,
-        comment: body.comment,
       });
 
       // One ticket per station: food → kitchen, drinks and hookahs → bar. An
@@ -597,7 +669,8 @@ staffDashboardRouter.post(
         shiftId: shift.id,
         staffId: req.staff!.staffId,
         serveMode: body.serveMode,
-        lines: body.items.map((it) => {
+        comment: body.comment,
+        lines: body.items.map((it, index) => {
           const menuItem = menuById.get(it.menuItemId)!;
           return {
             menuItemId: it.menuItemId,
@@ -605,6 +678,7 @@ staffDashboardRouter.post(
             comment: it.comment,
             priceCzk: menuItem.priceCzk,
             section: menuItem.station ?? menuItem.category.section,
+            picks: picksByLine[index],
           };
         }),
       });
@@ -885,7 +959,7 @@ staffDashboardRouter.post(
 );
 
 const TableLinesSchema = z
-  .array(z.object({ orderItemId: z.string().min(1), qty: z.number().int().min(1).max(500) }))
+  .array(z.object({ orderItemId: z.string().min(1), qty: z.number().int().min(1).max(999) }))
   .min(1)
   .max(100);
 

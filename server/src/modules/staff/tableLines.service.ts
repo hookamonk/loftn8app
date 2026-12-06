@@ -40,6 +40,7 @@ async function loadLines(ctx: Ctx, tableId: number, lines: TableLine[], verb: st
       ticketId: true,
       readyAt: true,
       servedAt: true,
+      parentItemId: true,
       menuItem: { select: { name: true } },
       order: {
         select: { id: true, tableId: true, status: true, table: { select: { venueId: true } }, session: { select: { shiftId: true } } },
@@ -71,6 +72,9 @@ async function loadLines(ctx: Ctx, tableId: number, lines: TableLine[], verb: st
       throw new HttpError(404, "ITEM_NOT_FOUND", "Позиция не найдена на этом столе");
     }
     const name = item.menuItem.name;
+    if (item.parentItemId) {
+      throw new HttpError(409, "SET_PICK", `${name} — из сета: только вместе с сетом`);
+    }
     if ((paid.get(item.id) ?? 0) > 0) throw new HttpError(409, "ITEM_ALREADY_PAID", `Уже оплачено: ${name}`);
     if (onPendingBill.has(item.id)) {
       throw new HttpError(409, "ITEM_ON_PENDING_BILL", `${name} — в выставленном счёте. Сначала отмените счёт.`);
@@ -163,11 +167,24 @@ export async function moveTableLines(ctx: Ctx, fromTableId: number, toTableId: n
       }
     }
 
+    // A sushi set moves with the sushi picked for it — always whole.
+    const picks = await tx.orderItem.findMany({
+      where: { parentItemId: { in: checked.map((line) => line.item.id) } },
+      select: { id: true, qty: true, parentItemId: true },
+    });
+    for (const { item, qty } of checked) {
+      if (qty < item.qty && picks.some((pick) => pick.parentItemId === item.id)) {
+        throw new HttpError(400, "SET_SPLIT", `${item.menuItem.name} переносится только целиком`);
+      }
+    }
+    const pickIds = new Set(picks.map((pick) => pick.id));
+
     // Tickets: move whole, or split off a copy for the new table.
     const newTicketFor = new Map<string, string>();
     for (const ticketId of touchedTickets) {
       const ticketItems = await tx.orderItem.findMany({ where: { ticketId }, select: { id: true, qty: true } });
       const movesAll = ticketItems.every((ticketItem) => {
+        if (pickIds.has(ticketItem.id)) return true;
         const line = checked.find((candidate) => candidate.item.id === ticketItem.id);
         return !!line && line.qty === ticketItem.qty;
       });
@@ -199,6 +216,7 @@ export async function moveTableLines(ctx: Ctx, fromTableId: number, toTableId: n
             etaAt: source.etaAt,
             etaMinutes: source.etaMinutes,
             byReadiness: source.byReadiness,
+            comment: source.comment,
           },
           select: { id: true },
         });
@@ -210,6 +228,7 @@ export async function moveTableLines(ctx: Ctx, fromTableId: number, toTableId: n
       const ticketId = item.ticketId ? newTicketFor.get(item.ticketId) ?? null : null;
       if (qty === item.qty) {
         await tx.orderItem.update({ where: { id: item.id }, data: { orderId: order.id, ticketId } });
+        await tx.orderItem.updateMany({ where: { parentItemId: item.id }, data: { orderId: order.id, ticketId } });
       } else {
         await tx.orderItem.update({ where: { id: item.id }, data: { qty: item.qty - qty } });
         await tx.orderItem.create({

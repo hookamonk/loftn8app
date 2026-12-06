@@ -387,7 +387,13 @@ export async function createTableOrder(payload: {
   sessionId: string;
   requestId?: string;
   comment?: string;
-  items: Array<{ menuItemId: number; qty: number; comment?: string }>;
+  items: Array<{
+    menuItemId: number;
+    qty: number;
+    comment?: string;
+    /** A sushi set: the sushi picked for it (0 Kč lines under the set). */
+    picks?: Array<{ menuItemId: number; qty: number; comment?: string }>;
+  }>;
   /** Kitchen: «По готовности» (each dish when ready) or «Всё вместе». */
   serveMode?: "readiness" | "together";
 }): Promise<ApiResult<any>> {
@@ -420,6 +426,8 @@ export type StationTicket = {
   etaMinutes?: number | null;
   /** «По готовности»: the kitchen marks each dish ready, the waiter carries out what is ready. */
   byReadiness?: boolean;
+  /** The waiter's comment to the whole order. */
+  comment?: string | null;
   table: { id: number; code: string; label: string | null };
   items: Array<{
     id: string;
@@ -436,6 +444,8 @@ export type StationTicket = {
     /** «По готовности» only: this dish is ready / was carried out. */
     readyAt?: string | null;
     servedAt?: string | null;
+    /** A sushi set's pick: shown as «+ PHILLY MAKI» under its set. */
+    parentItemId?: string | null;
   }>;
   cancellations: Array<{
     id: string;

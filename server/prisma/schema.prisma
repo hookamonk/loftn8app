@@ -236,13 +236,19 @@ model OrderItem {
   // «По готовности» tickets only: when this dish was ready / carried out.
   readyAt    DateTime?
   servedAt   DateTime?
+  // A sushi set's pick: the roll the waiter chose for the set — 0 Kč, on the
+  // set's ticket, made and carried out with it. Staff only; guests see the set.
+  parentItemId String?
   menuItem   MenuItem @relation(fields: [menuItemId], references: [id])
   order      Order    @relation(fields: [orderId], references: [id])
   ticket     StationTicket? @relation(fields: [ticketId], references: [id])
+  parent     OrderItem?  @relation("SetPicks", fields: [parentItemId], references: [id], onDelete: Cascade)
+  picks      OrderItem[] @relation("SetPicks")
 
   @@index([orderId])
   @@index([menuItemId])
   @@index([ticketId])
+  @@index([parentItemId])
 }
 
 // One batch of lines for one station (kitchen, bar or hookah zone), created
@@ -278,6 +284,9 @@ model StationTicket {
   // «По готовности»: each dish is marked ready and carried out on its own
   // (the waiter chose it when sending). Off: the whole ticket at once.
   byReadiness    Boolean      @default(false)
+  // The waiter's comment to the whole order (this send), shown on top of the
+  // card on every station it went to. Staff only — guests never see it.
+  comment        String?
   updatedAt      DateTime     @updatedAt
 
   venue          Venue        @relation(fields: [venueId], references: [id])

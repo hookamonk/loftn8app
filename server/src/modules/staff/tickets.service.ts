@@ -134,6 +134,8 @@ export type TicketLine = {
   comment?: string | null;
   priceCzk: number;
   section: MenuSection;
+  /** A sushi set: the sushi picked for it — 0 Kč lines on the same ticket. */
+  picks?: Array<{ menuItemId: number; qty: number; comment?: string | null }>;
 };
 
 /**
@@ -151,8 +153,11 @@ export async function createStationTickets(
     lines: TicketLine[];
     /** «По готовности»: the kitchen marks each dish ready on its own. */
     serveMode?: "readiness" | "together";
+    /** The waiter's comment to the whole order: on top of every card of this send. */
+    comment?: string | null;
   }
 ) {
+  const comment = params.comment?.trim() || null;
   const ticketIds: string[] = [];
 
   for (const station of SECTION_ORDER) {
@@ -180,20 +185,41 @@ export async function createStationTickets(
         station,
         isAddon: earlier > 0,
         createdById: params.staffId,
-        // Only the kitchen, and only for two dishes or more.
+        // Only the kitchen, and only for two dishes or more (a set with its
+        // picks is one dish).
         byReadiness: station === "DISHES" && params.serveMode === "readiness" && lines.length >= 2,
-        items: {
-          create: lines.map((line) => ({
-            orderId: params.orderId,
-            menuItemId: line.menuItemId,
-            qty: line.qty,
-            comment: line.comment?.trim() || null,
-            priceCzk: line.priceCzk,
-          })),
-        },
+        comment,
       },
       select: { id: true },
     });
+
+    // One by one, in the order sent: a set's picks need its id.
+    for (const line of lines) {
+      const item = await tx.orderItem.create({
+        data: {
+          orderId: params.orderId,
+          ticketId: ticket.id,
+          menuItemId: line.menuItemId,
+          qty: line.qty,
+          comment: line.comment?.trim() || null,
+          priceCzk: line.priceCzk,
+        },
+        select: { id: true },
+      });
+      if (line.picks?.length) {
+        await tx.orderItem.createMany({
+          data: line.picks.map((pick) => ({
+            orderId: params.orderId,
+            ticketId: ticket.id,
+            menuItemId: pick.menuItemId,
+            qty: pick.qty,
+            comment: pick.comment?.trim() || null,
+            priceCzk: 0,
+            parentItemId: item.id,
+          })),
+        });
+      }
+    }
 
     ticketIds.push(ticket.id);
   }
@@ -220,6 +246,7 @@ const ticketSelect = {
   etaAt: true,
   etaMinutes: true,
   byReadiness: true,
+  comment: true,
   table: { select: { id: true, code: true, label: true } },
   venue: { select: { slug: true } },
   items: {
@@ -232,6 +259,7 @@ const ticketSelect = {
       priceCzk: true,
       readyAt: true,
       servedAt: true,
+      parentItemId: true,
       menuItem: { select: { id: true, name: true, nameCs: true, description: true } },
     },
   },
@@ -267,6 +295,8 @@ function toTicketView(ticket: TicketRow) {
     etaAt: ticket.etaAt,
     etaMinutes: ticket.etaMinutes,
     byReadiness: ticket.byReadiness,
+    // The waiter's comment to the whole order.
+    comment: ticket.comment,
     table: toPublicTable(ticket.table),
     items: ticket.items.map((item) => ({
       id: item.id,
@@ -283,6 +313,8 @@ function toTicketView(ticket: TicketRow) {
       // «По готовности»: this dish is ready / was carried out.
       readyAt: item.readyAt,
       servedAt: item.servedAt,
+      // A sushi set's pick («+ PHILLY MAKI» under the set).
+      parentItemId: item.parentItemId,
     })),
     cancellations: ticket.cancellations.map(({ menuItem, ...line }) => ({
       ...line,
@@ -533,9 +565,20 @@ export async function markLinesReady(params: LineActionParams) {
 
   const now = new Date();
   const result = await prisma.$transaction(async (tx) => {
+    // A sushi set is one dish: its picks are ready with it (a pick stands for
+    // its whole set).
+    let chosen: Prisma.OrderItemWhereInput = {};
+    if (params.itemIds) {
+      const rows = await tx.orderItem.findMany({
+        where: { ticketId: ticket.id, id: { in: params.itemIds } },
+        select: { id: true, parentItemId: true },
+      });
+      const heads = Array.from(new Set(rows.map((row) => row.parentItemId ?? row.id)));
+      chosen = { OR: [{ id: { in: heads } }, { parentItemId: { in: heads } }] };
+    }
     // Atomic: a double tap or a second tablet marks nothing twice.
     const marked = await tx.orderItem.updateMany({
-      where: { ticketId: ticket.id, readyAt: null, ...(params.itemIds ? { id: { in: params.itemIds } } : {}) },
+      where: { ticketId: ticket.id, readyAt: null, ...chosen },
       data: { readyAt: now },
     });
     if (marked.count === 0) return null;
@@ -624,6 +667,7 @@ export async function cancelOrderLine(params: {
       priceCzk: true,
       menuItemId: true,
       ticketId: true,
+      parentItemId: true,
       menuItem: { select: { name: true, nameCs: true } },
       ticket: { select: { status: true } },
       order: { select: { status: true, tableId: true, table: { select: { venueId: true } } } },
@@ -632,6 +676,9 @@ export async function cancelOrderLine(params: {
 
   if (!item || item.orderId !== params.orderId || item.order.table.venueId !== params.venueId) {
     throw new HttpError(404, "ITEM_NOT_FOUND", "Позиция не найдена");
+  }
+  if (item.parentItemId) {
+    throw new HttpError(409, "SET_PICK", "Суши из сета отменяются только вместе с сетом");
   }
   if (item.order.status === "CANCELLED") {
     throw new HttpError(409, "ORDER_CANCELLED", "Заказ уже отменён");
@@ -684,6 +731,8 @@ export async function cancelOrderLine(params: {
     });
 
     if (qty >= fresh.qty) {
+      // A sushi set goes with the sushi picked for it.
+      await tx.orderItem.deleteMany({ where: { parentItemId: item.id } });
       await tx.orderItem.delete({ where: { id: item.id } });
     } else {
       await tx.orderItem.update({ where: { id: item.id }, data: { qty: fresh.qty - qty } });
@@ -803,14 +852,19 @@ export async function setTicketEta(params: {
 /* ------------------------------------------------------------------------ */
 
 function linesSummary(
-  items: Array<{ qty: number; menuItem: { name: string; nameCs?: string | null; description?: string | null } }>,
+  items: Array<{
+    qty: number;
+    parentItemId?: string | null;
+    menuItem: { name: string; nameCs?: string | null; description?: string | null };
+  }>,
   max = 140,
   czech = false
 ) {
   const text = items
     .map((item) => {
       const portion = portionOf(item.menuItem.description);
-      return `${(czech && item.menuItem.nameCs) || item.menuItem.name}${portion ? ` ${portion}` : ""} ×${item.qty}`;
+      // A sushi set's pick reads «+ PHILLY MAKI ×1» right after its set.
+      return `${item.parentItemId ? "+ " : ""}${(czech && item.menuItem.nameCs) || item.menuItem.name}${portion ? ` ${portion}` : ""} ×${item.qty}`;
     })
     .join(", ");
   return text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`;
@@ -947,8 +1001,10 @@ async function notifyLinesReady(ticketId: string, readyAt: Date, opts?: { except
 
   const now = ticket.items.filter((item) => item.readyAt && item.readyAt.getTime() === readyAt.getTime());
   if (now.length === 0) return;
-  const ready = ticket.items.filter((item) => item.readyAt).length;
-  const total = ticket.items.length;
+  // Dishes, not lines: a sushi set with its picks counts once.
+  const dishes = ticket.items.filter((item) => !item.parentItemId);
+  const ready = dishes.filter((item) => item.readyAt).length;
+  const total = dishes.length;
   const tableCode = toPublicTable(ticket.table).code;
   await alertRoles(ticket.venueId, deliverRolesFor(ticket.station), {
     kind: "TICKET_READY",

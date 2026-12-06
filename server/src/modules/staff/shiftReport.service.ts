@@ -84,6 +84,8 @@ export async function buildShiftReport(shiftId: string) {
         id: true,
         table: { select: { id: true, code: true, label: true } },
         items: {
+          // The sold dishes: a sushi set counts as the set, not its picks.
+          where: { parentItemId: null },
           select: {
             id: true,
             qty: true,

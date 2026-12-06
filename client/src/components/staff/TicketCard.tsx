@@ -109,8 +109,19 @@ export function TicketCard({
 }) {
   const dish = (line: { name: string; nameCs?: string | null }) => (czechNames && line.nameCs) || line.name;
   const byReadiness = !!ticket.byReadiness;
-  const readyCount = ticket.items.filter((line) => line.readyAt).length;
+  // Dishes, not lines: a sushi set with the sushi picked for it is one dish.
+  const dishes = ticket.items.filter((line) => !line.parentItemId);
+  const readyCount = dishes.filter((line) => line.readyAt).length;
   const lines = deliverOnly ? ticket.items.filter((line) => line.readyAt && !line.servedAt) : ticket.items;
+  // A set's picks ride under it as «+» lines; a pick whose set isn't shown stands alone.
+  const shownIds = new Set(lines.map((line) => line.id));
+  const picksOf = new Map<string, Line[]>();
+  for (const line of lines) {
+    if (line.parentItemId && shownIds.has(line.parentItemId)) {
+      picksOf.set(line.parentItemId, [...(picksOf.get(line.parentItemId) ?? []), line]);
+    }
+  }
+  const heads = lines.filter((line) => !line.parentItemId || !shownIds.has(line.parentItemId));
   const canMarkLines =
     !!onItemReady && byReadiness && (ticket.status === "NEW" || ticket.status === "ACCEPTED");
   const lg = size === "lg";
@@ -144,7 +155,7 @@ export function TicketCard({
             <span
               className={`rounded-full bg-violet-500/25 px-2 py-0.5 font-semibold text-violet-100 ${lg ? "text-xs" : "text-[11px]"}`}
             >
-              {deliverOnly ? `Готово ${readyCount} из ${ticket.items.length}` : "По готовности"}
+              {deliverOnly ? `Готово ${readyCount} из ${dishes.length}` : "По готовности"}
             </span>
           ) : null}
           {showStatus || cancelled ? (
@@ -174,52 +185,86 @@ export function TicketCard({
         </div>
       ) : null}
 
+      {/* The waiter's comment to the whole order. */}
+      {ticket.comment ? (
+        <div
+          className={[
+            "mt-2 rounded-xl border border-amber-300/25 bg-amber-400/10 px-2.5 py-1.5 font-semibold text-amber-200",
+            lg ? "text-base" : "text-xs",
+          ].join(" ")}
+        >
+          <span className="text-amber-200/60">К заказу: </span>
+          {ticket.comment}
+        </div>
+      ) : null}
+
       <div className={`mt-2.5 space-y-1.5 ${lg ? "text-lg" : "text-sm"}`}>
-        {lines.map((line) => (
-          <div key={line.id} className="flex items-start justify-between gap-2">
-            <div className={`min-w-0 ${cancelled ? "line-through" : ""} ${byReadiness && line.readyAt && !deliverOnly ? "opacity-55" : ""}`}>
-              <div className="text-white">
-                <span className="font-bold tabular-nums">{line.qty} ×</span> {dish(line)}
-                {line.portion ? <span className="font-semibold text-white/60"> · {line.portion}</span> : null}
+        {heads.map((line) => (
+          <div key={line.id}>
+            <div className="flex items-start justify-between gap-2">
+              <div className={`min-w-0 ${cancelled ? "line-through" : ""} ${byReadiness && line.readyAt && !deliverOnly ? "opacity-55" : ""}`}>
+                <div className="text-white">
+                  {line.parentItemId ? "+ " : ""}
+                  <span className="font-bold tabular-nums">{line.qty} ×</span> {dish(line)}
+                  {line.portion ? <span className="font-semibold text-white/60"> · {line.portion}</span> : null}
+                </div>
+                {line.comment ? (
+                  <div className={`${lg ? "text-base" : "text-xs"} font-medium text-amber-200`}>{line.comment}</div>
+                ) : null}
               </div>
-              {line.comment ? (
-                <div className={`${lg ? "text-base" : "text-xs"} font-medium text-amber-200`}>{line.comment}</div>
+              {/* «По готовности»: each dish says where it is, or the kitchen marks it ready. */}
+              {byReadiness && !cancelled && !deliverOnly ? (
+                line.servedAt ? (
+                  <span className={`shrink-0 font-semibold text-white/45 ${lg ? "text-sm" : "text-[11px]"}`}>✓ вынесено</span>
+                ) : line.readyAt ? (
+                  <span className={`shrink-0 font-semibold text-emerald-300 ${lg ? "text-sm" : "text-[11px]"}`}>
+                    ✓ готово {clock(line.readyAt)}
+                  </span>
+                ) : canMarkLines ? (
+                  <button
+                    type="button"
+                    disabled={itemBusyId === line.id}
+                    onClick={() => onItemReady!(line)}
+                    className={[
+                      "shrink-0 rounded-xl bg-emerald-400 font-semibold text-black transition active:scale-[0.98] disabled:opacity-50",
+                      lg ? "h-11 px-4 text-base" : "h-8 px-3 text-xs",
+                    ].join(" ")}
+                  >
+                    {itemBusyId === line.id ? "…" : "Готово"}
+                  </button>
+                ) : (
+                  <span className={`shrink-0 text-white/45 ${lg ? "text-sm" : "text-[11px]"}`}>готовится</span>
+                )
               ) : null}
-            </div>
-            {/* «По готовности»: each dish says where it is, or the kitchen marks it ready. */}
-            {byReadiness && !cancelled && !deliverOnly ? (
-              line.servedAt ? (
-                <span className={`shrink-0 font-semibold text-white/45 ${lg ? "text-sm" : "text-[11px]"}`}>✓ вынесено</span>
-              ) : line.readyAt ? (
-                <span className={`shrink-0 font-semibold text-emerald-300 ${lg ? "text-sm" : "text-[11px]"}`}>
-                  ✓ готово {clock(line.readyAt)}
-                </span>
-              ) : canMarkLines ? (
+              {onCancelLine && !cancelled && !line.parentItemId ? (
                 <button
                   type="button"
-                  disabled={itemBusyId === line.id}
-                  onClick={() => onItemReady!(line)}
-                  className={[
-                    "shrink-0 rounded-xl bg-emerald-400 font-semibold text-black transition active:scale-[0.98] disabled:opacity-50",
-                    lg ? "h-11 px-4 text-base" : "h-8 px-3 text-xs",
-                  ].join(" ")}
+                  aria-label={`Отменить ${line.name}`}
+                  onClick={() => onCancelLine(line)}
+                  className="grid h-8 w-8 shrink-0 place-items-center rounded-xl border border-white/10 bg-white/5 text-sm text-white/60 active:bg-white/15"
                 >
-                  {itemBusyId === line.id ? "…" : "Готово"}
+                  ✕
                 </button>
-              ) : (
-                <span className={`shrink-0 text-white/45 ${lg ? "text-sm" : "text-[11px]"}`}>готовится</span>
-              )
-            ) : null}
-            {onCancelLine && !cancelled ? (
-              <button
-                type="button"
-                aria-label={`Отменить ${line.name}`}
-                onClick={() => onCancelLine(line)}
-                className="grid h-8 w-8 shrink-0 place-items-center rounded-xl border border-white/10 bg-white/5 text-sm text-white/60 active:bg-white/15"
+              ) : null}
+            </div>
+            {/* The sushi picked for a set: made and carried out with it. */}
+            {picksOf.get(line.id)?.map((pick) => (
+              <div
+                key={pick.id}
+                className={[
+                  "pl-4 font-semibold text-emerald-200",
+                  lg ? "text-base" : "text-[13px]",
+                  cancelled ? "line-through" : "",
+                  byReadiness && line.readyAt && !deliverOnly ? "opacity-55" : "",
+                ].join(" ")}
               >
-                ✕
-              </button>
-            ) : null}
+                + <span className="tabular-nums">{pick.qty} ×</span> {dish(pick)}
+                {pick.portion ? <span className="text-emerald-200/60"> · {pick.portion}</span> : null}
+                {pick.comment ? (
+                  <div className={`pl-4 font-medium text-amber-200 ${lg ? "text-base" : "text-xs"}`}>{pick.comment}</div>
+                ) : null}
+              </div>
+            ))}
           </div>
         ))}
 

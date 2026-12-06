@@ -9,6 +9,7 @@ import { useToast } from "@/providers/toast";
 import { useEscapeToClose } from "@/lib/useModalA11y";
 import { orderSectionsForRole } from "@/lib/staffRoles";
 import { portionOf } from "@/lib/portion";
+import { fitsSet, setPickKind } from "@/lib/setPicks";
 import type { MenuCategory, MenuItem, MenuResponse, MenuSection } from "@/types";
 
 /**
@@ -18,22 +19,46 @@ import type { MenuCategory, MenuItem, MenuResponse, MenuSection } from "@/types"
  *
  * Built for speed: the first category is open right away, the others are one
  * tap away in the row above; dishes are compact tiles two per row, one tap on
- * a tile adds it (a «−» appears on it). Search shows tiles from every section. The order sits in one line at the bottom — tap it for the list,
- * quantities and comments (for a hookah: flavour and strength).
+ * a tile adds it (a «−» appears on it) and opens its comment field right in the
+ * tile (for a hookah: flavour and strength). Search shows tiles from every
+ * section. The order sits in one line at the bottom — tap it for the list.
  *
  * On save every line goes straight to its station: food → kitchen, drinks and
  * hookahs → bar. Two dishes or more for the kitchen: the waiter says how they
  * go out — «По готовности» (each when ready) or «Всё вместе».
+ *
+ * A sushi set (SUSHI SET …, SUSHI MENU …) asks which sushi go into it; they
+ * ride under the set as «+» lines at 0 Kč, so the kitchen sees what to make.
  */
 
+type DraftPick = { menuItemId: number; name: string; qty: number; comment: string };
+
 type DraftItem = {
+  /** A dish: one line per dish ("d12"). A sushi set: every set its own line. */
+  key: string;
   menuItemId: number;
   name: string;
   portion: string | null;
   priceCzk: number;
   qty: number;
   comment: string;
+  /** A sushi set: the sushi picked for it. */
+  picks?: DraftPick[];
 };
+
+/** Choosing the sushi of a set: a new set, or changing one already in the order. */
+type Picking = {
+  set: MenuItem;
+  candidates: MenuItem[];
+  editKey: string | null;
+  chosen: Record<number, number>;
+  /** A comment to one sushi of the set («без огурца»). */
+  pickComments: Record<number, string>;
+  /** A comment to the whole set. */
+  comment: string;
+};
+
+const dishKey = (menuItemId: number) => `d${menuItemId}`;
 
 const SECTION_LABEL: Record<MenuSection, string> = {
   DISHES: "Еда",
@@ -85,12 +110,22 @@ function ItemTile({
   item,
   qty,
   hint,
+  priceCzk,
+  comment,
+  commentPlaceholder,
+  onComment,
   onAdd,
   onMinus,
 }: {
   item: MenuItem;
   qty: number;
   hint?: string | null;
+  /** The price shown on the tile (a sushi picked for a set: 0 Kč). */
+  priceCzk?: number;
+  /** Once added, the comment field sits right in the tile — tap and type. */
+  comment?: string;
+  commentPlaceholder?: string;
+  onComment?: (comment: string) => void;
   onAdd: () => void;
   onMinus: () => void;
 }) {
@@ -121,7 +156,7 @@ function ItemTile({
           either way, so a tile never jumps under the finger. */}
       <div className="mt-auto flex h-6 items-center justify-between gap-1 pt-0.5">
         <div className="pointer-events-none min-w-0 truncate text-[10.5px] font-medium text-white/55">
-          {item.priceCzk} Kč
+          {priceCzk ?? item.priceCzk} Kč
           {portion ? <span className="text-white/35"> · {portion}</span> : null}
         </div>
         {qty > 0 ? (
@@ -146,6 +181,20 @@ function ItemTile({
           </div>
         ) : null}
       </div>
+      {qty > 0 && onComment ? (
+        <input
+          aria-label={`Комментарий: ${item.name}`}
+          className="relative mt-1 h-7 w-full rounded-md border border-white/10 bg-black/45 px-2 text-[12px] text-amber-100 outline-none placeholder:text-white/30 focus:border-white/30"
+          placeholder={commentPlaceholder ?? "Комментарий"}
+          value={comment ?? ""}
+          maxLength={300}
+          enterKeyHint="done"
+          onChange={(e) => onComment(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") e.currentTarget.blur();
+          }}
+        />
+      ) : null}
     </div>
   );
 }
@@ -184,14 +233,19 @@ export function OrderComposer({
   const { staff } = useStaffSession();
   const { push } = useToast();
   const [listOpen, setListOpen] = useState(false);
-  useEscapeToClose(open && !listOpen, onClose);
-  useEscapeToClose(open && listOpen, () => setListOpen(false));
+  const [picking, setPicking] = useState<Picking | null>(null);
+  useEscapeToClose(open && !listOpen && !picking, onClose);
+  useEscapeToClose(open && listOpen && !picking, () => setListOpen(false));
+  useEscapeToClose(open && !!picking, () => setPicking(null));
+  const setSeq = useRef(0);
 
   const [menu, setMenu] = useState<MenuResponse | null>(null);
   const [items, setItems] = useState<DraftItem[]>([]);
   const [section, setSection] = useState<MenuSection>("DISHES");
   const [catId, setCatId] = useState<number | null>(null);
   const [search, setSearch] = useState("");
+  // The comment to the whole order: on top of the kitchen / bar card.
+  const [orderComment, setOrderComment] = useState("");
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
@@ -202,8 +256,10 @@ export function OrderComposer({
     if (!open) return;
     setItems([]);
     setSearch("");
+    setOrderComment("");
     setCatId(null);
     setListOpen(false);
+    setPicking(null);
   }, [open, tableId]);
 
   useEffect(() => {
@@ -297,8 +353,25 @@ export function OrderComposer({
     scrollRef.current?.scrollTo({ top: 0 });
   }, [section, catId, query]);
 
-  const draftById = useMemo(() => new Map(items.map((i) => [i.menuItemId, i])), [items]);
+  // How many of each dish are in the order (several sets of one kind add up).
+  const qtyById = useMemo(() => {
+    const map = new Map<number, number>();
+    for (const line of items) map.set(line.menuItemId, (map.get(line.menuItemId) ?? 0) + line.qty);
+    return map;
+  }, [items]);
+  const lineByKey = useMemo(() => new Map(items.map((line) => [line.key, line])), [items]);
   const totalQty = items.reduce((sum, i) => sum + i.qty, 0);
+  // The category every dish sits in: a set's sushi come from its own category.
+  const categoryOfItem = useMemo(() => {
+    const map = new Map<number, MenuCategory>();
+    for (const category of menu?.categories ?? []) for (const item of category.items) map.set(item.id, category);
+    return map;
+  }, [menu]);
+  const setCandidates = (set: MenuItem) => {
+    const kind = setPickKind(set);
+    if (!kind) return [];
+    return (categoryOfItem.get(set.id)?.items ?? []).filter((item) => item.id !== set.id && fitsSet(kind, item));
+  };
   // Which station makes each dish (a dessert may go to the bar).
   const stationById = useMemo(() => {
     const map = new Map<number, MenuSection>();
@@ -325,8 +398,15 @@ export function OrderComposer({
 
   const add = (item: MenuItem) => {
     tapFeedback();
+    // A sushi set first asks which sushi go into it.
+    const candidates = setCandidates(item);
+    if (candidates.length) {
+      setPicking({ set: item, candidates, editKey: null, chosen: {}, pickComments: {}, comment: "" });
+      return;
+    }
+    const key = dishKey(item.id);
     setItems((current) => {
-      const index = current.findIndex((entry) => entry.menuItemId === item.id);
+      const index = current.findIndex((entry) => entry.key === key);
       if (index >= 0) {
         const next = [...current];
         next[index] = { ...next[index], qty: next[index].qty + 1 };
@@ -335,6 +415,7 @@ export function OrderComposer({
       return [
         ...current,
         {
+          key,
           menuItemId: item.id,
           name: item.name,
           portion: portionOf(item.description),
@@ -346,20 +427,89 @@ export function OrderComposer({
     });
   };
 
-  const setLineComment = (menuItemId: number, comment: string) =>
-    setItems((current) => current.map((i) => (i.menuItemId === menuItemId ? { ...i, comment } : i)));
+  const setLineComment = (key: string, comment: string) =>
+    setItems((current) => current.map((i) => (i.key === key ? { ...i, comment } : i)));
 
-  const remove = (menuItemId: number) =>
+  const removeLine = (key: string) => setItems((current) => current.filter((i) => i.key !== key));
+
+  const minusLine = (key: string) =>
     setItems((current) =>
-      current
-        .map((i) => (i.menuItemId === menuItemId ? { ...i, qty: i.qty - 1 } : i))
-        .filter((i) => i.qty > 0)
+      current.map((i) => (i.key === key ? { ...i, qty: i.qty - 1 } : i)).filter((i) => i.qty > 0)
     );
 
-  const addById = (menuItemId: number) => {
-    const line = draftById.get(menuItemId);
-    if (!line) return;
-    setItems((current) => current.map((i) => (i.menuItemId === menuItemId ? { ...i, qty: i.qty + 1 } : i)));
+  const plusLine = (key: string) =>
+    setItems((current) => current.map((i) => (i.key === key ? { ...i, qty: i.qty + 1 } : i)));
+
+  /** «−» on a tile: one dish less; for a sushi set — the last set of that kind. */
+  const minusTile = (item: MenuItem) => {
+    const lines = items.filter((line) => line.menuItemId === item.id);
+    const last = lines[lines.length - 1];
+    if (!last) return;
+    if (last.picks) removeLine(last.key);
+    else minusLine(last.key);
+  };
+
+  const editPicks = (line: DraftItem) => {
+    const set = menu?.categories.flatMap((category) => category.items).find((item) => item.id === line.menuItemId);
+    const candidates = set ? setCandidates(set) : [];
+    if (!set || !line.picks || candidates.length === 0) return;
+    setPicking({
+      set,
+      candidates,
+      editKey: line.key,
+      chosen: Object.fromEntries(line.picks.map((pick) => [pick.menuItemId, pick.qty])),
+      pickComments: Object.fromEntries(line.picks.map((pick) => [pick.menuItemId, pick.comment])),
+      comment: line.comment,
+    });
+  };
+
+  const setPickComment = (menuItemId: number, comment: string) =>
+    setPicking((current) =>
+      current ? { ...current, pickComments: { ...current.pickComments, [menuItemId]: comment } } : current
+    );
+
+  const changePick = (menuItemId: number, delta: 1 | -1) => {
+    if (delta > 0) tapFeedback();
+    setPicking((current) => {
+      if (!current) return current;
+      const qty = Math.max(0, Math.min(50, (current.chosen[menuItemId] ?? 0) + delta));
+      return { ...current, chosen: { ...current.chosen, [menuItemId]: qty } };
+    });
+  };
+
+  const pickedCount = picking ? Object.values(picking.chosen).reduce((sum, qty) => sum + qty, 0) : 0;
+
+  const confirmPicks = () => {
+    if (!picking) return;
+    const picks = picking.candidates
+      .filter((candidate) => (picking.chosen[candidate.id] ?? 0) > 0)
+      .map((candidate) => ({
+        menuItemId: candidate.id,
+        name: candidate.name,
+        qty: picking.chosen[candidate.id],
+        comment: picking.pickComments[candidate.id] ?? "",
+      }));
+    // Without a single sushi the kitchen wouldn't know what to make.
+    if (picks.length === 0) return;
+    const { set, editKey, comment } = picking;
+    setItems((current) =>
+      editKey
+        ? current.map((line) => (line.key === editKey ? { ...line, picks, comment } : line))
+        : [
+            ...current,
+            {
+              key: `s${set.id}-${++setSeq.current}`,
+              menuItemId: set.id,
+              name: set.name,
+              portion: portionOf(set.description),
+              priceCzk: set.priceCzk,
+              qty: 1,
+              comment,
+              picks,
+            },
+          ]
+    );
+    setPicking(null);
   };
 
   const chooseSection = (next: MenuSection) => {
@@ -379,10 +529,20 @@ export function OrderComposer({
       sessionId,
       requestId,
       ...(serveMode ? { serveMode } : {}),
+      ...(orderComment.trim() ? { comment: orderComment.trim() } : {}),
       items: items.map((i) => ({
         menuItemId: i.menuItemId,
         qty: i.qty,
         comment: i.comment.trim() || undefined,
+        ...(i.picks?.length
+          ? {
+              picks: i.picks.map((pick) => ({
+                menuItemId: pick.menuItemId,
+                qty: pick.qty,
+                ...(pick.comment.trim() ? { comment: pick.comment.trim() } : {}),
+              })),
+            }
+          : {}),
       })),
     }).finally(() => {
       savingRef.current = false;
@@ -407,16 +567,40 @@ export function OrderComposer({
 
   if (!open) return null;
 
-  const tile = (item: MenuItem, hint?: string | null) => (
-    <ItemTile
-      key={item.id}
-      item={item}
-      hint={hint}
-      qty={draftById.get(item.id)?.qty ?? 0}
-      onAdd={() => add(item)}
-      onMinus={() => remove(item.id)}
+  const tile = (item: MenuItem, hint?: string | null) => {
+    // A sushi set takes its comment in the sushi window (several sets — several lines).
+    const isSet = !!setPickKind(item) && setCandidates(item).length > 0;
+    const key = dishKey(item.id);
+    return (
+      <ItemTile
+        key={item.id}
+        item={item}
+        hint={hint}
+        qty={qtyById.get(item.id) ?? 0}
+        comment={isSet ? undefined : lineByKey.get(key)?.comment}
+        commentPlaceholder={sectionById.get(item.id) === "HOOKAH" ? "Вкус, крепость" : "Комментарий"}
+        onComment={isSet ? undefined : (text) => setLineComment(key, text)}
+        onAdd={() => add(item)}
+        onMinus={() => minusTile(item)}
+      />
+    );
+  };
+
+  // The comment to the whole order — right above «Отправить», once something is added.
+  const orderCommentField = items.length ? (
+    <input
+      aria-label="Комментарий ко всему заказу"
+      className="mb-2 h-9 w-full rounded-lg border border-white/10 bg-black/30 px-2.5 text-[12.5px] text-amber-100 outline-none placeholder:text-white/35 focus:border-white/25"
+      placeholder="Комментарий ко всему заказу"
+      value={orderComment}
+      maxLength={500}
+      enterKeyHint="done"
+      onChange={(e) => setOrderComment(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") e.currentTarget.blur();
+      }}
     />
-  );
+  ) : null;
 
   const sendButtons = askServeMode ? (
     <>
@@ -563,6 +747,7 @@ export function OrderComposer({
             </span>
             <span className="shrink-0 text-[16px] font-bold text-white">{totalCzk} Kč</span>
           </button>
+          {orderCommentField}
           {sendButtons}
         </div>
       </div>
@@ -586,7 +771,7 @@ export function OrderComposer({
             </div>
             <div className="flex-1 space-y-1.5 overflow-y-auto px-3 pb-2">
               {items.map((line) => (
-                <div key={line.menuItemId} className="rounded-xl border border-white/10 bg-white/[0.04] p-2">
+                <div key={line.key} className="rounded-xl border border-white/10 bg-white/[0.04] p-2">
                   <div className="flex items-center gap-2">
                     <div className="min-w-0 flex-1">
                       <div className="line-clamp-2 text-[12.5px] font-semibold leading-[15px] text-white">
@@ -594,11 +779,44 @@ export function OrderComposer({
                         {line.portion ? <span className="font-medium text-white/45"> · {line.portion}</span> : null}
                       </div>
                       <div className="mt-0.5 text-[11.5px] text-white/50">
-                        {line.priceCzk} Kč × {line.qty} = {line.priceCzk * line.qty} Kč
+                        {line.picks ? `${line.priceCzk} Kč` : `${line.priceCzk} Kč × ${line.qty} = ${line.priceCzk * line.qty} Kč`}
                       </div>
                     </div>
-                    <SmallQty qty={line.qty} onMinus={() => remove(line.menuItemId)} onPlus={() => addById(line.menuItemId)} />
+                    {line.picks ? (
+                      // A sushi set: change its sushi, or take the set off.
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => editPicks(line)}
+                          className="h-8 rounded-lg border border-white/10 bg-black/30 px-2.5 text-[12px] font-semibold text-white/85 active:bg-white/10"
+                        >
+                          Изменить
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Убрать: ${line.name}`}
+                          onClick={() => removeLine(line.key)}
+                          className="grid h-8 w-8 place-items-center rounded-lg border border-white/10 bg-black/30 text-base text-white active:bg-white/10"
+                        >
+                          −
+                        </button>
+                      </div>
+                    ) : (
+                      <SmallQty qty={line.qty} onMinus={() => minusLine(line.key)} onPlus={() => plusLine(line.key)} />
+                    )}
                   </div>
+                  {line.picks ? (
+                    <div className="mt-1 space-y-0.5">
+                      {line.picks.map((pick) => (
+                        <div key={pick.menuItemId} className="text-[12px] font-medium leading-[15px] text-emerald-200/90">
+                          + {pick.qty} × {pick.name}
+                          {pick.comment.trim() ? (
+                            <div className="pl-3 text-[11.5px] font-medium text-amber-200">{pick.comment.trim()}</div>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
                   <input
                     className="mt-1.5 h-8 w-full rounded-lg border border-white/10 bg-black/30 px-2.5 text-[12.5px] text-white outline-none placeholder:text-white/30 focus:border-white/25"
                     placeholder={
@@ -608,12 +826,78 @@ export function OrderComposer({
                     }
                     value={line.comment}
                     maxLength={300}
-                    onChange={(e) => setLineComment(line.menuItemId, e.target.value)}
+                    onChange={(e) => setLineComment(line.key, e.target.value)}
                   />
                 </div>
               ))}
             </div>
-            <div className="border-t border-white/10 px-3 pt-2">{sendButtons}</div>
+            <div className="border-t border-white/10 px-3 pt-2">
+              {orderCommentField}
+              {sendButtons}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* A sushi set: which sushi go into it (0 Kč each). */}
+      {picking ? (
+        <div className="fixed inset-0 z-[96] flex items-end justify-center" role="dialog" aria-modal="true">
+          <button type="button" aria-label="Закрыть" className="absolute inset-0 bg-black/60" onClick={() => setPicking(null)} />
+          <div className="relative flex max-h-[85dvh] w-full max-w-md flex-col rounded-t-2xl border border-white/10 bg-[#0c0c11] staff-sheet-bottom">
+            <div className="flex items-center justify-between gap-3 px-3 pb-2 pt-3">
+              <div className="min-w-0">
+                <div className="truncate text-[15px] font-semibold text-white">{picking.set.name}</div>
+                <div className="text-[11.5px] text-white/50">Выберите суши · {picking.set.priceCzk} Kč за сет</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPicking(null)}
+                className="h-8 shrink-0 rounded-lg border border-white/10 bg-white/5 px-3 text-[12px] font-semibold text-white/80"
+              >
+                Отмена
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto px-3 pb-2">
+              <div className="grid grid-cols-2 gap-1">
+                {picking.candidates.map((candidate) => (
+                  <ItemTile
+                    key={candidate.id}
+                    item={candidate}
+                    priceCzk={0}
+                    qty={picking.chosen[candidate.id] ?? 0}
+                    comment={picking.pickComments[candidate.id] ?? ""}
+                    onComment={(text) => setPickComment(candidate.id, text)}
+                    onAdd={() => changePick(candidate.id, 1)}
+                    onMinus={() => changePick(candidate.id, -1)}
+                  />
+                ))}
+              </div>
+            </div>
+            <div className="border-t border-white/10 px-3 pt-2">
+              <input
+                aria-label={`Комментарий: ${picking.set.name}`}
+                className="mb-2 h-9 w-full rounded-lg border border-white/10 bg-black/30 px-2.5 text-[12.5px] text-amber-100 outline-none placeholder:text-white/30 focus:border-white/25"
+                placeholder="Комментарий"
+                value={picking.comment}
+                maxLength={300}
+                enterKeyHint="done"
+                onChange={(e) => {
+                  const comment = e.target.value;
+                  setPicking((current) => (current ? { ...current, comment } : current));
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") e.currentTarget.blur();
+                }}
+              />
+              <button
+                type="button"
+                disabled={pickedCount === 0}
+                onClick={confirmPicks}
+                className="h-12 w-full rounded-xl bg-white text-[15px] font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
+              >
+                {pickedCount === 0 ? "Выберите суши" : picking.editKey ? `Сохранить · ${pickedCount} шт.` : `Добавить · ${pickedCount} шт.`}
+              </button>
+            </div>
           </div>
         </div>
       ) : null}
