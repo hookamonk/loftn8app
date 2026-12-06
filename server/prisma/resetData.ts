@@ -58,6 +58,7 @@ async function main() {
 
   // Children first → parents. No cascades in the schema, so order matters.
   await prisma.$transaction([
+    prisma.loyaltyAdjustment.deleteMany({}),
     prisma.loyaltyTransaction.deleteMany({}),
     prisma.paymentConfirmation.deleteMany({}),
     prisma.paymentRequest.deleteMany({}),

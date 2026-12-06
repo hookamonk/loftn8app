@@ -15,6 +15,7 @@ model Venue {
   createdAt            DateTime                @default(now())
   updatedAt            DateTime                @updatedAt
   loyaltyTransactions  LoyaltyTransaction[]
+  loyaltyAdjustments   LoyaltyAdjustment[]
   menuCategories       MenuCategory[]
   paymentConfirmations PaymentConfirmation[]
   pushSubscriptions    StaffPushSubscription[]
@@ -143,6 +144,7 @@ model User {
 
   sessions             GuestSession[]
   loyaltyTransactions  LoyaltyTransaction[]
+  loyaltyAdjustments   LoyaltyAdjustment[]
   orders               Order[]
   paymentConfirmations PaymentConfirmation[]
   pushSubscriptions    GuestPushSubscription[]
@@ -430,6 +432,7 @@ model StaffUser {
   createdAt            DateTime                @default(now())
   updatedAt            DateTime                @updatedAt
   loyaltyTxns          LoyaltyTransaction[]
+  loyaltyAdjustments   LoyaltyAdjustment[]
   paymentConfirmations PaymentConfirmation[]
   paymentRequests      PaymentRequest[]
   pushSubscriptions    StaffPushSubscription[]
@@ -469,7 +472,9 @@ model LoyaltyTransaction {
   venueId               Int
   userId                String
   staffId               String
-  paymentConfirmationId String              @unique
+  // The payment the cashback was earned on. Null: a bonus the admin credited
+  // by hand (see LoyaltyAdjustment) — spent exactly like earned cashback.
+  paymentConfirmationId String?             @unique
   baseAmountCzk         Int
   cashbackCzk           Int
   availableAt           DateTime            @default(now())
@@ -477,14 +482,35 @@ model LoyaltyTransaction {
   redeemedAt            DateTime?
   redeemedInPaymentConfirmationId String?
   createdAt             DateTime            @default(now())
-  paymentConfirmation   PaymentConfirmation @relation(fields: [paymentConfirmationId], references: [id])
+  paymentConfirmation   PaymentConfirmation? @relation(fields: [paymentConfirmationId], references: [id], onDelete: Restrict)
   staff                 StaffUser           @relation(fields: [staffId], references: [id])
   user                  User                @relation(fields: [userId], references: [id])
   venue                 Venue               @relation(fields: [venueId], references: [id])
+  adjustment            LoyaltyAdjustment?
 
   @@index([userId, availableAt])
   @@index([userId, createdAt])
   @@index([venueId, createdAt])
+}
+
+// Cashback the admin credited or wrote off by hand — who, when, how much, why.
+//   amountCzk > 0  a bonus: its own LoyaltyTransaction (loyaltyTxnId), usable from the next day
+//   amountCzk < 0  a write-off: taken off the guest's balance at once
+model LoyaltyAdjustment {
+  id           String              @id @default(cuid())
+  venueId      Int
+  userId       String
+  staffId      String
+  amountCzk    Int
+  reason       String?
+  loyaltyTxnId String?             @unique
+  createdAt    DateTime            @default(now())
+  venue        Venue               @relation(fields: [venueId], references: [id])
+  user         User                @relation(fields: [userId], references: [id])
+  staff        StaffUser           @relation(fields: [staffId], references: [id])
+  loyaltyTxn   LoyaltyTransaction? @relation(fields: [loyaltyTxnId], references: [id], onDelete: Restrict)
+
+  @@index([userId, venueId, createdAt])
 }
 
 model StaffPushSubscription {

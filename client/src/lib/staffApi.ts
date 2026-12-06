@@ -1028,6 +1028,43 @@ export async function getAdminUsers(
   ).then((r) => (r.ok ? { ok: true, data: { users: r.data.users } } : r));
 }
 
+// ===== ADMIN: A GUEST'S CASHBACK BY HAND =====
+/** Cashback is kept per venue — every operation names one. */
+export type AdminCashbackVenue = Exclude<AdminVenueScope, "all">;
+
+export type AdminGuestCashback = {
+  venue: { slug: string; name: string };
+  user: { id: string; name: string; email: string | null; phone: string | null };
+  /** Usable at the till now. */
+  availableCzk: number;
+  /** Usable from the next day (fresh cashback, a bonus credited today). */
+  pendingCzk: number;
+  nextAvailableAt: string | null;
+  /** The admin's operations: + credited, − written off. */
+  adjustments: Array<{ id: string; amountCzk: number; reason: string | null; createdAt: string; staff: string }>;
+};
+
+export async function getAdminGuestCashback(
+  userId: string,
+  venue: AdminCashbackVenue
+): Promise<ApiResult<AdminGuestCashback>> {
+  return tryPaths<{ ok: true } & AdminGuestCashback>(
+    [withQuery(`/staff/admin/users/${encodeURIComponent(userId)}/cashback`, { venue })],
+    { method: "GET" },
+    { fresh: true }
+  );
+}
+
+export async function adjustAdminGuestCashback(
+  userId: string,
+  payload: { venue: AdminCashbackVenue; action: "credit" | "debit"; amountCzk: number; reason?: string }
+): Promise<ApiResult<AdminGuestCashback>> {
+  return tryPaths<{ ok: true } & AdminGuestCashback>(
+    [`/staff/admin/users/${encodeURIComponent(userId)}/cashback`],
+    { method: "POST", body: JSON.stringify(payload) }
+  );
+}
+
 // ===== ADMIN MENU EDITOR =====
 export type AdminMenuSection = "DISHES" | "DRINKS" | "HOOKAH";
 

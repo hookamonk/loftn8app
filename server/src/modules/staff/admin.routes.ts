@@ -1,9 +1,12 @@
 import { Router } from "express";
+import { z } from "zod";
 import { prisma } from "../../db/prisma";
 import { asyncHandler } from "../../utils/asyncHandler";
+import { validate } from "../../middleware/validate";
 import { requireStaffAuth, requireAdminOnly } from "./staff.middleware";
 import { HttpError } from "../../utils/httpError";
 import { summarizeLoyalty } from "../../utils/loyalty";
+import { CASHBACK_ADJUST_MAX_CZK, adjustGuestCashback, guestCashback } from "./cashbackAdjust.service";
 import {
   resolveVenueSlug,
   venueCandidateSlugs,
@@ -272,5 +275,49 @@ staffAdminRouter.get(
     });
 
     res.json({ ok: true, users: usersWithBonuses });
+  })
+);
+
+// КЭШБЭК ГОСТЯ ВРУЧНУЮ — начислить (с завтра) / списать (сразу). Кэшбэк копится
+// по точкам, поэтому каждая операция — на одну выбранную точку.
+async function oneVenue(raw: unknown) {
+  const scope = await resolveVenueScope(raw);
+  if (scope.scope === "all") throw new HttpError(400, "VENUE_REQUIRED", "Выберите точку");
+  const venue = scope.venues[0];
+  return { id: venue.id, slug: scope.scope, name: venueShortNameBySlug(venue.slug) };
+}
+
+staffAdminRouter.get(
+  "/users/:id/cashback",
+  asyncHandler(async (req, res) => {
+    const venue = await oneVenue(req.query.venue);
+    const data = await guestCashback(String(req.params.id), venue.id);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json({ ok: true, venue: { slug: venue.slug, name: venue.name }, ...data });
+  })
+);
+
+const CashbackAdjustSchema = z.object({
+  venue: z.string().trim().min(1),
+  action: z.enum(["credit", "debit"]),
+  amountCzk: z.number().int().min(1).max(CASHBACK_ADJUST_MAX_CZK),
+  reason: z.string().trim().max(200).optional(),
+});
+
+staffAdminRouter.post(
+  "/users/:id/cashback",
+  validate(CashbackAdjustSchema),
+  asyncHandler(async (req, res) => {
+    const body = req.body as z.infer<typeof CashbackAdjustSchema>;
+    const venue = await oneVenue(body.venue);
+    const data = await adjustGuestCashback({
+      userId: String(req.params.id),
+      venueId: venue.id,
+      staffId: req.staff!.staffId,
+      action: body.action,
+      amountCzk: body.amountCzk,
+      reason: body.reason,
+    });
+    res.json({ ok: true, venue: { slug: venue.slug, name: venue.name }, ...data });
   })
 );

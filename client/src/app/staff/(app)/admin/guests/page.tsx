@@ -8,6 +8,7 @@ import {
   type AdminVenueScope,
 } from "@/lib/staffApi";
 import { useStaffSession } from "@/providers/staffSession";
+import { GuestCashbackSheet } from "@/components/staff/GuestCashbackSheet";
 
 const VENUES: Array<{ key: AdminVenueScope; label: string }> = [
   { key: "all", label: "Все точки" },
@@ -79,6 +80,8 @@ export default function StaffAdminGuestsPage() {
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  // Tap a guest: their cashback — «Начислить» / «Списать».
+  const [cashbackFor, setCashbackFor] = useState<AdminUserItem | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -176,7 +179,13 @@ export default function StaffAdminGuestsPage() {
           {/* Mobile: cards */}
           <div className="space-y-2.5 lg:hidden">
             {filtered.map((u) => (
-              <div key={u.id} className="rounded-[20px] border border-white/10 bg-white/[0.04] p-4">
+              <button
+                key={u.id}
+                type="button"
+                aria-label={`Кешбэк: ${u.name}`}
+                onClick={() => setCashbackFor(u)}
+                className="block w-full rounded-[20px] border border-white/10 bg-white/[0.04] p-4 text-left transition active:bg-white/[0.08]"
+              >
                 <div className="flex items-center gap-3">
                   <div className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl border border-white/12 bg-white/10 text-sm font-semibold text-white">
                     {initials(u.name)}
@@ -188,10 +197,10 @@ export default function StaffAdminGuestsPage() {
                   </div>
                   <div className="shrink-0 text-right">
                     <div className="text-base font-semibold text-emerald-300">{u.bonusCzk} Kč</div>
-                    <div className="text-[10px] uppercase tracking-[0.14em] text-white/35">бонусы</div>
+                    <div className="text-[10px] uppercase tracking-[0.14em] text-white/35">бонусы ›</div>
                   </div>
                 </div>
-              </div>
+              </button>
             ))}
           </div>
 
@@ -211,7 +220,13 @@ export default function StaffAdminGuestsPage() {
                 {filtered.map((u) => (
                   <tr
                     key={u.id}
-                    className="border-t border-white/8 text-white/80 transition hover:bg-white/[0.03]"
+                    tabIndex={0}
+                    aria-label={`Кешбэк: ${u.name}`}
+                    onClick={() => setCashbackFor(u)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") setCashbackFor(u);
+                    }}
+                    className="cursor-pointer border-t border-white/8 text-white/80 transition hover:bg-white/[0.05]"
                   >
                     <td className="px-5 py-3.5">
                       <div className="flex items-center gap-3">
@@ -237,6 +252,15 @@ export default function StaffAdminGuestsPage() {
           </div>
         </>
       )}
+
+      {cashbackFor ? (
+        <GuestCashbackSheet
+          guest={cashbackFor}
+          initialVenue={venue === "all" ? "nekazanka" : venue}
+          onClose={() => setCashbackFor(null)}
+          onChanged={() => void load()}
+        />
+      ) : null}
     </div>
   );
 }
