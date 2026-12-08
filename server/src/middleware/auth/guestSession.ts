@@ -6,6 +6,7 @@ import { normalizeVenueSlug, resolveVenueSlug } from "../../config/venues";
 import { prisma } from "../../db/prisma";
 import { expireGuestSessionIfInactiveAfterPayment } from "../../modules/guest/sessionExpiry";
 import { HttpError } from "../../utils/httpError";
+import { clearAuthCookie } from "../../utils/cookies";
 
 type GuestPayload = { sessionId: string };
 type UserPayload = { userId: string; role: string };
@@ -47,7 +48,6 @@ export async function guestSessionAuth(
 			shiftId: true,
 			startedAt: true,
 			endedAt: true,
-			stayOptIn: true,
 			table: {
 				select: {
 					id: true,
@@ -76,13 +76,7 @@ export async function guestSessionAuth(
 		startedAt: session.startedAt,
 	});
 	if (expiry.expired) {
-		const isProd = env.NODE_ENV === "production";
-		res.clearCookie("gsid", {
-			sameSite: isProd ? "none" : "lax",
-			secure: isProd,
-			domain: env.COOKIE_DOMAIN || undefined,
-			path: "/",
-		});
+		clearAuthCookie(res, "gsid");
 		return next(
 			new HttpError(401, "SESSION_NOT_FOUND", "Session not found or ended"),
 		);
@@ -122,8 +116,6 @@ export async function guestSessionAuth(
 				req.user = user;
 
 				if (session.userId !== user.id) {
-					// The staff table list shows who sits there — refresh it now.
-					emitStaffEvent(session.table.venueId, { kind: "DATA_CHANGED" });
 					const syncedSession = await prisma.guestSession.update({
 						where: { id: session.id },
 						data: { userId: user.id },
@@ -134,7 +126,6 @@ export async function guestSessionAuth(
 							shiftId: true,
 							startedAt: true,
 							endedAt: true,
-							stayOptIn: true,
 							table: {
 								select: {
 									id: true,
@@ -151,6 +142,9 @@ export async function guestSessionAuth(
 						},
 					});
 					req.guestSession = syncedSession;
+					// The staff table list shows who sits there — refresh it now
+					// that the session really carries the guest (not before).
+					emitStaffEvent(session.table.venueId, { kind: "DATA_CHANGED" });
 				}
 			}
 		} catch {}

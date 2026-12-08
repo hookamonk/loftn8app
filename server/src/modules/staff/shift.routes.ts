@@ -4,6 +4,7 @@ import { asyncHandler } from "../../utils/asyncHandler";
 import { HttpError } from "../../utils/httpError";
 import { requireStaffAuth, requireStaffRole } from "./staff.middleware";
 import { getOpenShift, getOpenShiftOrThrow, invalidateOpenShiftCache } from "./shiftCache";
+import { toPublicTable } from "./tableView";
 
 export const staffShiftRouter = Router();
 
@@ -141,40 +142,6 @@ staffShiftRouter.post(
   })
 );
 
-// staff leave
-staffShiftRouter.post(
-  "/leave",
-  asyncHandler(async (req, res) => {
-    const venueId = req.staff!.venueId;
-    const staffId = req.staff!.staffId;
-
-    const shift = await getOpenShiftOrThrow(venueId);
-
-    const participant = await prisma.shiftParticipant.findUnique({
-      where: {
-        shiftId_staffId: {
-          shiftId: shift.id,
-          staffId,
-        },
-      },
-    });
-
-    if (!participant) {
-      return res.json({ ok: true });
-    }
-
-    await prisma.shiftParticipant.update({
-      where: { id: participant.id },
-      data: {
-        isActive: false,
-        leftAt: new Date(),
-      },
-    });
-
-    res.json({ ok: true });
-  })
-);
-
 // manager close
 staffShiftRouter.post(
   "/close",
@@ -183,33 +150,66 @@ staffShiftRouter.post(
     const venueId = req.staff!.venueId;
     const managerId = req.staff!.staffId;
 
-    const shift = await getOpenShift(venueId);
-    if (!shift) {
-      throw new HttpError(404, "SHIFT_NOT_FOUND", "Active shift not found");
-    }
-
     const now = new Date();
 
-    await prisma.$transaction(async (tx) => {
-      await tx.shiftParticipant.updateMany({
-        where: { shiftId: shift.id, isActive: true },
-        data: { isActive: false, leftAt: now },
-      });
+    // Same per-venue advisory lock as /open: opening and closing (or two
+    // managers closing) never interleave. The shift is read fresh inside it.
+    const shift = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${venueId})`;
 
-      await tx.guestSession.updateMany({
-        where: { shiftId: shift.id, endedAt: null },
-        data: { endedAt: now },
+      const open = await tx.shift.findFirst({
+        where: { venueId, status: "OPEN" },
+        orderBy: { openedAt: "desc" },
+        select: { id: true },
       });
+      if (!open) {
+        throw new HttpError(404, "SHIFT_NOT_FOUND", "Active shift not found");
+      }
 
-      await tx.shift.update({
-        where: { id: shift.id },
+      const closed = await tx.shift.updateMany({
+        where: { id: open.id, status: "OPEN" },
         data: {
           status: "CLOSED",
           closedAt: now,
           closedByManagerId: managerId,
         },
       });
-    });
+      if (closed.count === 0) {
+        throw new HttpError(409, "SHIFT_ALREADY_CLOSED", "Shift is already closed");
+      }
+
+      // A bill still waiting may already be paid at the terminal: it is never
+      // cancelled silently — the shift stays open until staff confirm or
+      // cancel it (the throw rolls the close back). Checked AFTER the Shift
+      // update on purpose: bill creation holds this row FOR SHARE, so the
+      // update above waited for any bill being written, and this read sees it;
+      // a bill started after the update finds the shift closed.
+      const pending = await tx.paymentRequest.findMany({
+        where: { status: "PENDING", session: { shiftId: open.id } },
+        orderBy: { createdAt: "asc" },
+        select: { table: { select: { code: true, label: true } } },
+      });
+      if (pending.length > 0) {
+        const tables = Array.from(new Set(pending.map((payment) => toPublicTable(payment.table).code)));
+        throw new HttpError(
+          409,
+          "PENDING_PAYMENTS",
+          `Есть неподтверждённые счета: стол ${tables.join(", ")}. Подтвердите или отмените их.`
+        );
+      }
+
+      await tx.shiftParticipant.updateMany({
+        where: { shiftId: open.id, isActive: true },
+        data: { isActive: false, leftAt: now },
+      });
+
+      await tx.guestSession.updateMany({
+        where: { shiftId: open.id, endedAt: null },
+        data: { endedAt: now },
+      });
+
+      return open;
+    }, { timeout: 15000, maxWait: 5000 });
 
     invalidateOpenShiftCache(venueId);
 

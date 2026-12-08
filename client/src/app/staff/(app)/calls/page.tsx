@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ackStationCall,
+  isNoShift,
   listCalls,
   listStationCalls,
   updateCallStatus,
@@ -73,6 +74,14 @@ export default function StaffCallsPage() {
     if (seq < appliedSeqRef.current) return;
     appliedSeqRef.current = seq;
 
+    // No open shift: nothing to answer — empty lists, no error.
+    if (isNoShift(result)) {
+      setErr(null);
+      setCalls([]);
+      setStationCalls([]);
+      return;
+    }
+
     if (fromStations.ok) setStationCalls(fromStations.data.calls);
 
     if (!result.ok) {
@@ -112,7 +121,7 @@ export default function StaffCallsPage() {
     setBusyId(null);
     if (!result.ok) push({ kind: "error", title: "Ошибка", message: result.error });
     else emitStaffLiveSync("station-call-acked");
-    await load({ silent: true });
+    await load({ silent: true, fresh: true });
   };
 
   const accept = async (call: StaffCall) => {
@@ -125,12 +134,12 @@ export default function StaffCallsPage() {
 
     if (!result.ok) {
       push({ kind: "error", title: "Ошибка", message: result.error });
-      await load({ silent: true });
+      await load({ silent: true, fresh: true });
       return;
     }
 
     emitStaffLiveSync("call-accepted");
-    await load({ silent: true });
+    await load({ silent: true, fresh: true });
   };
 
   return (

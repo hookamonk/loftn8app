@@ -6,6 +6,7 @@ import { api, errorText } from "@/lib/api";
 import { ensureBackendWarm } from "@/lib/backendWarmup";
 import { markAnonBypassAuthOnce } from "@/lib/guestFlow";
 import { beginGuestPushOptIn, completeGuestPushOptIn } from "@/lib/guestPush";
+import { guestErrorText } from "@/lib/guestErrors";
 import { getVenueName } from "@/lib/venue";
 import { useToast } from "@/providers/toast";
 import { useAuth } from "@/providers/auth";
@@ -64,7 +65,7 @@ function sanitizeNextPath(raw: string | null | undefined) {
   return value;
 }
 
-function humanError(message: string, isCz: boolean) {
+function humanError(message: string, isCz: boolean, error?: unknown) {
   const raw = String(message || "");
 
   if (raw.includes("ACCOUNT_EXISTS"))
@@ -112,7 +113,8 @@ function humanError(message: string, isCz: boolean) {
   if (raw.includes("Failed to fetch") || raw.includes("Request failed") || raw.includes("HTTP 5"))
     return isCz ? "Nepodařilo se spojit se serverem. Zkuste to znovu." : "Couldn't reach the server. Please try again.";
 
-  return isCz ? "Něco se pokazilo. Zkuste to znovu." : "Something went wrong. Please try again.";
+  // Anything else (no connection, timeout, …): the shared guest wording.
+  return guestErrorText(error, isCz);
 }
 
 function Input({
@@ -234,7 +236,7 @@ export default function AuthPage() {
 
   const fail = (error: unknown) => {
     const raw = errorText(error);
-    const message = humanError(raw, isCz);
+    const message = humanError(raw, isCz, error);
     setErr(message);
 
     if (raw.includes("ACCOUNT_EXISTS")) {
@@ -354,10 +356,13 @@ export default function AuthPage() {
     }
   };
 
-  const submitSocial = async (social: SocialToken, consentGiven: boolean) => {
+  // `fromTap`: called right inside the guest's own tap (the consent dialog).
+  // The Google / Apple callback arrives without one — no notification prompt
+  // from there (the browser would refuse it and the one-time ask would be lost).
+  const submitSocial = async (social: SocialToken, consentGiven: boolean, fromTap: boolean) => {
     resetErrors();
     setBusy(true);
-    const pushOptIn = beginGuestPushOptIn();
+    const pushOptIn = fromTap ? beginGuestPushOptIn() : null;
 
     try {
       const result = await api<{ ok: true; user: GuestUser }>(`/auth/guest/${social.provider}`, {
@@ -366,7 +371,7 @@ export default function AuthPage() {
       });
       setPendingSocial(null);
       await signedIn(result.user, isCz ? "Přihlášeno" : "Signed in");
-      void completeGuestPushOptIn(pushOptIn, lang);
+      if (pushOptIn) void completeGuestPushOptIn(pushOptIn, lang);
     } catch (error) {
       if (errorText(error).includes("CONSENT_REQUIRED") && !consentGiven) {
         // New guest: one more tap with the consent ticked.
@@ -517,7 +522,7 @@ export default function AuthPage() {
                 type="button"
                 className={btnPrimary}
                 disabled={!socialConsent || busy}
-                onClick={() => void submitSocial(pendingSocial, true)}
+                onClick={() => void submitSocial(pendingSocial, true, true)}
               >
                 {busy ? (isCz ? "Moment…" : "One moment…") : isCz ? "Pokračovat" : "Continue"}
               </button>
@@ -576,7 +581,7 @@ export default function AuthPage() {
                     mode={mode}
                     isCz={isCz}
                     disabled={busy}
-                    onToken={(social) => void submitSocial(social, consent)}
+                    onToken={(social) => void submitSocial(social, consent, false)}
                     onError={(message) => setErr(message)}
                   />
                 </div>

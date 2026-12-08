@@ -59,6 +59,41 @@ function ensureConfiguredOrThrow() {
   configured = true;
 }
 
+/** Subscriptions kept per staff account / per guest; older ones are dropped. */
+export const MAX_PUSH_SUBSCRIPTIONS = 20;
+
+// Endpoints of the real browser push services. Anything else is refused, so
+// the server never posts to an address a client made up (SSRF).
+// Chrome / Android / Samsung / Edge on Android: fcm (older ones: android);
+// Firefox: mozilla; Safari / iOS: apple; Edge on Windows: WNS.
+const PUSH_HOSTS = [
+  "fcm.googleapis.com",
+  "android.googleapis.com",
+  "updates.push.services.mozilla.com",
+  "web.push.apple.com",
+];
+const PUSH_HOST_SUFFIXES = [".push.apple.com", ".push.services.mozilla.com", ".notify.windows.com", ".wns.windows.com"];
+
+export function isAllowedPushEndpoint(endpoint: string) {
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    console.warn("push endpoint rejected:", "(not a URL)");
+    return false;
+  }
+  const host = url.hostname.toLowerCase();
+  const allowed =
+    url.protocol === "https:" &&
+    !url.username &&
+    !url.password &&
+    (!url.port || url.port === "443") &&
+    (PUSH_HOSTS.includes(host) || PUSH_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix)));
+  // Host only — never the full URL or keys (the path is the device's token).
+  if (!allowed) console.warn("push endpoint rejected:", host);
+  return allowed;
+}
+
 export function uniqueTag(base: string) {
   return `${base}:${Date.now()}:${Math.random().toString(16).slice(2, 8)}`;
 }
@@ -68,19 +103,17 @@ function sleep(ms: number) {
 }
 
 async function sendOnce(s: WebPushSubscriptionRow, json: string) {
-  await Promise.race([
-    webpush.sendNotification(
-      { endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } },
-      json,
-      {
-        TTL: 60 * 60 * 4,
-        urgency: "high" as any,
-      }
-    ),
-    sleep(SEND_TIMEOUT_MS).then(() => {
-      throw new Error("PUSH_TIMEOUT");
-    }),
-  ]);
+  // web-push's own socket timeout aborts the request (a Promise.race left the
+  // request running in the background after "timing out").
+  await webpush.sendNotification(
+    { endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } },
+    json,
+    {
+      TTL: 60 * 60 * 4,
+      urgency: "high",
+      timeout: SEND_TIMEOUT_MS,
+    }
+  );
 }
 
 export async function sendWebPush(

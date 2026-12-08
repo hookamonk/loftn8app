@@ -4,7 +4,8 @@ import { prisma } from "../../db/prisma";
 import { asyncHandler } from "../../utils/asyncHandler";
 import { requireStaffAuth, requireAdminOnly } from "./staff.middleware";
 import { HttpError } from "../../utils/httpError";
-import { resolveVenueSlug, venueCandidateSlugs, venueNameBySlug } from "../../config/venues";
+import { resolveVenueSlug, venueNameBySlug } from "../../config/venues";
+import { findActiveVenue } from "../../utils/venue";
 import { invalidateMenuCache } from "../menu/menu.routes";
 
 /**
@@ -24,11 +25,7 @@ async function resolveOneVenue(raw: unknown): Promise<{ id: number; slug: string
   const slug = resolveVenueSlug(String(raw ?? ""));
   if (!slug) throw new HttpError(400, "VENUE_REQUIRED", "Choose a venue to edit");
 
-  const venue = await prisma.venue.findFirst({
-    where: { slug: { in: venueCandidateSlugs(slug) }, isActive: true },
-    orderBy: { id: "asc" },
-    select: { id: true, slug: true },
-  });
+  const venue = await findActiveVenue(slug);
   if (!venue) throw new HttpError(404, "VENUE_NOT_FOUND", "Venue not found");
 
   return venue;

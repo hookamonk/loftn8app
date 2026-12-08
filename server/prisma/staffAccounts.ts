@@ -29,7 +29,7 @@ export async function upsertVenueStaffAccounts(
     venueId: number;
     venueSlug: string;
     envPrefix: string;
-    /** Fall back to `<username>_1234` when no password is set (dev only). */
+    /** Fall back to `<username>_1234` for a NEW account when no password is set (dev only). */
     allowDefaultPasswords: boolean;
   }
 ): Promise<StaffAccountResult[]> {
@@ -67,11 +67,24 @@ export async function upsertVenueStaffAccounts(
       });
       continue;
     }
+    // A default password is only ever given to a NEW account: an existing
+    // one keeps its password unless the env variable sets one explicitly.
+    if (taken && !envPassword) {
+      results.push({
+        role: def.role,
+        label: def.label,
+        username,
+        status: "skipped",
+        note: `уже есть; пароль не меняется без STAFF_${params.envPrefix}_${def.key}_PASSWORD`,
+      });
+      continue;
+    }
 
     const passwordHash = await bcrypt.hash(password, 10);
     await prisma.staffUser.upsert({
       where: { username },
-      update: { role: def.role, venueId: params.venueId, passwordHash, isActive: true },
+      // isActive is left alone: an account someone disabled stays disabled.
+      update: { role: def.role, venueId: params.venueId, passwordHash },
       create: { role: def.role, venueId: params.venueId, username, passwordHash, isActive: true },
     });
 
@@ -85,4 +98,19 @@ export async function upsertVenueStaffAccounts(
   }
 
   return results;
+}
+
+export const ADMIN_PASSWORD_MIN_LENGTH = 12;
+
+/**
+ * STAFF_ADMIN_PASSWORD, or null when it is not set. There is no default admin
+ * password, and a short one is refused outright.
+ */
+export function adminPasswordFromEnv(): string | null {
+  const password = process.env.STAFF_ADMIN_PASSWORD;
+  if (!password) return null;
+  if (password.length < ADMIN_PASSWORD_MIN_LENGTH) {
+    throw new Error(`STAFF_ADMIN_PASSWORD must be at least ${ADMIN_PASSWORD_MIN_LENGTH} characters.`);
+  }
+  return password;
 }

@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { getVenueName } from "@/lib/venue";
 import { beginGuestPushOptIn, completeGuestPushOptIn } from "@/lib/guestPush";
+import { guestErrorText } from "@/lib/guestErrors";
 import { useToast } from "@/providers/toast";
 import { RequireTable } from "@/components/RequireTable";
 import { useAuth } from "@/providers/auth";
@@ -195,9 +196,11 @@ export default function CallPage() {
 
   const calls = feed?.calls ?? [];
 
-  // The waiter request is closed by staff only when the order is punched in,
-  // so its card stays locked until then.
-  const waiter = calls.find((call) => call.type === "WAITER" && call.status !== "DONE");
+  // The waiter request is the TABLE's (whoever at the table called), exactly
+  // like the menu's button: sent → on the way, locked until staff punch the
+  // order in and the request is gone.
+  const request = feed?.orderRequest ?? null;
+  const waiterCalled = Boolean(request);
 
   // Hookah / message: the button is locked only while the request is still
   // open; the status keeps showing for a while after staff accepted it.
@@ -205,7 +208,15 @@ export default function CallPage() {
   const hookahLatest = calls.find((call) => call.type === "HOOKAH");
   const messageLatest = calls.find((call) => call.type === "HELP");
 
-  const waiterStatus = serviceStatus(waiter, "waiter", now, isCz);
+  const waiterStatus = !request
+    ? undefined
+    : request.status === "ACKED"
+      ? isCz
+        ? "Na cestě"
+        : "On the way"
+      : isCz
+        ? "Odesláno"
+        : "Sent";
   const hookahStatus = serviceStatus(hookahLatest, "hookah", now, isCz);
   const messageStatus = serviceStatus(messageLatest, "message", now, isCz);
 
@@ -250,7 +261,7 @@ export default function CallPage() {
       push({
         kind: "error",
         title: isCz ? "Chyba" : "Error",
-        message: e instanceof Error ? e.message : isCz ? "Nepodařilo se odeslat" : "Failed",
+        message: guestErrorText(e, isCz),
       });
     } finally {
       setBusy(false);
@@ -275,7 +286,7 @@ export default function CallPage() {
 
         <div className="grid gap-2.5">
           <ActionCard
-            disabled={busy || Boolean(waiter)}
+            disabled={busy || waiterCalled}
             title={isCz ? "Zavolat číšníka" : "Call the waiter"}
             subtitle={isCz ? "Přijde přijmout objednávku" : "They'll come to take your order"}
             status={waiterStatus}

@@ -5,14 +5,11 @@ import { useRouter } from "next/navigation";
 import { getStaffMe, staffLogin, type ApiResult } from "@/lib/staffApi";
 import { homeForRole } from "@/lib/staffRoles";
 import { useStaffSession } from "@/providers/staffSession";
-import { enablePush, ensureServiceWorker, rebindPushIfPossible } from "@/lib/staffPush";
 import { ensureBackendWarm } from "@/lib/backendWarmup";
 import {
   getStoredStaffVenueSlug,
   getVenueCatalog,
-  refreshVenueCatalog,
   setStaffVenueSlug,
-  type VenueOption,
   type VenueSlug,
 } from "@/lib/venue";
 
@@ -55,7 +52,7 @@ function LoginForm() {
   const router = useRouter();
   const { setStaff } = useStaffSession();
 
-  const [venues, setVenues] = useState<VenueOption[]>(() => getVenueCatalog());
+  const venues = getVenueCatalog();
   const [selectedVenue, setSelectedVenue] = useState<VenueSlug>(() => getStoredStaffVenueSlug() ?? "loft-zizkov");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -80,16 +77,6 @@ function LoginForm() {
       active = false;
     };
   }, [router, setStaff]);
-
-  useEffect(() => {
-    let active = true;
-    void refreshVenueCatalog().then((catalog) => {
-      if (active) setVenues(catalog);
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
 
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -117,17 +104,10 @@ function LoginForm() {
     if (staff.venueSlug) setStaffVenueSlug(staff.venueSlug);
     setStaff(staff);
 
-    // Подписку на push запускаем в фоне (не блокируя переход) — иначе медленный
-    // запрос/диалог разрешения задерживал вход и приходилось жать дважды.
-    // Вызов стартует синхронно в рамках жеста клика, поэтому диалог разрешения
-    // браузер всё равно показывает. Если здесь не выйдет (iOS без установки на
-    // экран «Домой», отказ в разрешении) — на экране «Смена» есть пошаговый
-    // мастер, который доводит уведомления до рабочего состояния.
-    void ensureServiceWorker()
-      .then(() => enablePush())
-      .then(() => rebindPushIfPossible())
-      .catch(() => {});
-
+    // Push is not asked for here: after the awaited login the tap no longer
+    // counts as a user gesture, so iOS would refuse the permission dialog.
+    // StaffGuard re-binds an existing subscription on every launch, and the
+    // «Уведомления» row on «Смена» asks from a real tap.
     router.replace(homeForRole(staff.role));
   };
 

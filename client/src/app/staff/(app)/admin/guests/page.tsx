@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  ADMIN_VENUES_WITH_ALL,
   getAdminUsers,
   type AdminUserItem,
   type AdminRange,
@@ -10,12 +11,7 @@ import {
 import { useStaffSession } from "@/providers/staffSession";
 import { GuestCashbackSheet } from "@/components/staff/GuestCashbackSheet";
 
-const VENUES: Array<{ key: AdminVenueScope; label: string }> = [
-  { key: "all", label: "Все точки" },
-  { key: "zizkov", label: "Žižkov" },
-  { key: "garden", label: "Garden" },
-  { key: "nekazanka", label: "Nekázanka" },
-];
+const VENUES = ADMIN_VENUES_WITH_ALL;
 
 const RANGES: Array<{ key: AdminRange; label: string }> = [
   { key: "today", label: "День" },

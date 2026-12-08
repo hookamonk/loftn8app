@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { setTicketEta } from "@/lib/staffApi";
 import { useToast } from "@/providers/toast";
-import { useEscapeToClose } from "@/lib/useModalA11y";
+import { StaffSheet } from "@/components/staff/StaffSheet";
 
 /**
  * Busy hours: the station says when the order will be ready (10–40 min). The
@@ -27,7 +27,6 @@ export function EtaSheet({
   onClose: () => void;
   onDone: () => void;
 }) {
-  useEscapeToClose(!!target, onClose);
   if (!target) return null;
   return <EtaForm key={target.ticketId} target={target} large={large} onClose={onClose} onDone={onDone} />;
 }
@@ -61,50 +60,45 @@ function EtaForm({
   const btn = large ? "h-16 text-xl" : "h-12 text-base";
 
   return (
-    <div className="fixed inset-0 z-[95] flex items-end justify-center sm:items-center" role="dialog" aria-modal="true">
-      <button type="button" aria-label="Закрыть" className="absolute inset-0 bg-black/60" onClick={onClose} />
+    <StaffSheet tableCode={target.tableCode} onClose={onClose} centerOnWide panelClassName="sm:rounded-3xl sm:pb-4">
+      <div className={`mt-1 font-semibold text-white ${large ? "text-2xl" : "text-lg"}`}>Выдача через</div>
 
-      <div className="relative w-full max-w-md rounded-t-3xl border border-white/10 bg-[#0c0c11] p-4 staff-sheet-bottom sm:rounded-3xl sm:pb-4">
-        <div className="text-[11px] tracking-[0.18em] text-white/40">СТОЛ {target.tableCode}</div>
-        <div className={`mt-1 font-semibold text-white ${large ? "text-2xl" : "text-lg"}`}>Выдача через</div>
-
-        <div className="mt-4 grid grid-cols-4 gap-2">
-          {ETA_CHOICES.map((minutes) => (
-            <button
-              key={minutes}
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void choose(minutes)}
-              className={[
-                "rounded-xl font-bold tabular-nums transition active:scale-[0.98] disabled:opacity-50",
-                btn,
-                target.current === minutes ? "bg-amber-400 text-black" : "border border-white/10 bg-white/5 text-white",
-              ].join(" ")}
-            >
-              {busy === minutes ? "…" : minutes}
-              <span className={`ml-0.5 font-medium ${large ? "text-sm" : "text-xs"} opacity-70`}>мин</span>
-            </button>
-          ))}
-        </div>
-
-        {target.current !== null ? (
+      <div className="mt-4 grid grid-cols-4 gap-2">
+        {ETA_CHOICES.map((minutes) => (
           <button
+            key={minutes}
             type="button"
             disabled={busy !== null}
-            onClick={() => void choose(null)}
-            className={`mt-3 w-full rounded-xl border border-white/10 font-semibold text-white/80 disabled:opacity-50 ${large ? "h-14 text-base" : "h-11 text-sm"}`}
+            onClick={() => void choose(minutes)}
+            className={[
+              "rounded-xl font-bold tabular-nums transition active:scale-[0.98] disabled:opacity-50",
+              btn,
+              target.current === minutes ? "bg-amber-400 text-black" : "border border-white/10 bg-white/5 text-white",
+            ].join(" ")}
           >
-            {busy === "clear" ? "…" : "Убрать время"}
+            {busy === minutes ? "…" : minutes}
+            <span className={`ml-0.5 font-medium ${large ? "text-sm" : "text-xs"} opacity-70`}>мин</span>
           </button>
-        ) : null}
+        ))}
+      </div>
+
+      {target.current !== null ? (
         <button
           type="button"
-          onClick={onClose}
-          className={`mt-2 w-full rounded-xl font-semibold text-white/60 ${large ? "h-14 text-base" : "h-11 text-sm"}`}
+          disabled={busy !== null}
+          onClick={() => void choose(null)}
+          className={`mt-3 w-full rounded-xl border border-white/10 font-semibold text-white/80 disabled:opacity-50 ${large ? "h-14 text-base" : "h-11 text-sm"}`}
         >
-          Назад
+          {busy === "clear" ? "…" : "Убрать время"}
         </button>
-      </div>
-    </div>
+      ) : null}
+      <button
+        type="button"
+        onClick={onClose}
+        className={`mt-2 w-full rounded-xl font-semibold text-white/60 ${large ? "h-14 text-base" : "h-11 text-sm"}`}
+      >
+        Назад
+      </button>
+    </StaffSheet>
   );
 }

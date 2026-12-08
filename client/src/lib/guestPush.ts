@@ -68,6 +68,11 @@ export function beginGuestPushOptIn(): GuestPushOptIn {
   if (current !== "default") return { permission: Promise.resolve(current) };
   if (wasAsked()) return { permission: Promise.resolve(current) };
 
+  // Not inside a live tap (the browser says so): the dialog would be refused,
+  // and the one-time ask must not be spent on that — keep it for a real tap.
+  const activation = (navigator as Navigator & { userActivation?: { isActive: boolean } }).userActivation;
+  if (activation && !activation.isActive) return { permission: Promise.resolve(current) };
+
   markAsked();
 
   try {

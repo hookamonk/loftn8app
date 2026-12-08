@@ -6,6 +6,7 @@ import { asyncHandler } from "../../utils/asyncHandler";
 import { HttpError } from "../../utils/httpError";
 import { validate } from "../../middleware/validate";
 import { userAuth } from "../../middleware/auth/userAuth";
+import { MAX_PUSH_SUBSCRIPTIONS, isAllowedPushEndpoint } from "../push/webPushSender";
 
 /**
  * Web-push subscriptions for registered guests. Mounted under /guest/push.
@@ -45,6 +46,10 @@ guestPushRouter.post(
     const userId = req.user!.id;
     const userAgent = String(req.headers["user-agent"] ?? "");
 
+    if (!isAllowedPushEndpoint(sub.endpoint)) {
+      throw new HttpError(400, "PUSH_ENDPOINT_INVALID", "Unsupported push endpoint");
+    }
+
     await prisma.guestPushSubscription.upsert({
       where: { endpoint: sub.endpoint },
       update: {
@@ -63,6 +68,17 @@ guestPushRouter.post(
         lang: sub.lang ?? "cs",
       },
     });
+
+    // Keep the guest's newest devices only.
+    const stale = await prisma.guestPushSubscription.findMany({
+      where: { userId },
+      orderBy: [{ updatedAt: "desc" }, { createdAt: "desc" }],
+      skip: MAX_PUSH_SUBSCRIPTIONS,
+      select: { id: true },
+    });
+    if (stale.length) {
+      await prisma.guestPushSubscription.deleteMany({ where: { id: { in: stale.map((row) => row.id) } } });
+    }
 
     res.json({ ok: true });
   })

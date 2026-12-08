@@ -26,14 +26,6 @@ export type MenuResponse = {
   categories: MenuCategory[];
 };
 
-export type CartItem = {
-  menuItemId: number;
-  name: string;
-  priceCzk: number;
-  qty: number;
-  comment?: string;
-};
-
 export type GuestUser = {
   id: string;
   name: string;
@@ -62,6 +54,8 @@ export type AccountReceipt = {
   items: Array<{
     key: string;
     name: string;
+    /** Czech dish name, when the bill snapshot has it. */
+    nameCs?: string | null;
     qty: number;
     totalCzk: number;
     comment?: string;

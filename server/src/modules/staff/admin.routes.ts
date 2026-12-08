@@ -5,14 +5,14 @@ import { asyncHandler } from "../../utils/asyncHandler";
 import { validate } from "../../middleware/validate";
 import { requireStaffAuth, requireAdminOnly } from "./staff.middleware";
 import { HttpError } from "../../utils/httpError";
-import { summarizeLoyalty } from "../../utils/loyalty";
+import { startOfPragueDay, summarizeLoyalty } from "../../utils/loyalty";
 import { CASHBACK_ADJUST_MAX_CZK, adjustGuestCashback, guestCashback } from "./cashbackAdjust.service";
 import {
   resolveVenueSlug,
-  venueCandidateSlugs,
   venueNameBySlug,
   venueShortNameBySlug,
 } from "../../config/venues";
+import { findActiveVenue } from "../../utils/venue";
 
 export const staffAdminRouter = Router();
 
@@ -31,8 +31,9 @@ function getRangeKey(raw: unknown): RangeKey {
 function getDateFromRange(range: RangeKey): Date | undefined {
   const now = new Date();
 
+  // The venue's day, not the server's (Render runs in UTC).
   if (range === "today") {
-    return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    return startOfPragueDay(now);
   }
 
   if (range === "week") {
@@ -78,17 +79,13 @@ export async function resolveVenueScope(raw: unknown): Promise<VenueScope> {
   const slug = resolveVenueSlug(value);
   if (!slug) throw new HttpError(400, "INVALID_VENUE", "Invalid venue");
 
-  const venue = await prisma.venue.findFirst({
-    where: { slug: { in: venueCandidateSlugs(slug) }, isActive: true },
-    orderBy: { id: "asc" },
-    select: { id: true, slug: true },
-  });
+  const venue = await findActiveVenue(slug);
   if (!venue) throw new HttpError(404, "VENUE_NOT_FOUND", "Venue not found");
 
-  return { scope: slug, venueIds: [venue.id], venues: [venue] };
+  return { scope: slug, venueIds: [venue.id], venues: [{ id: venue.id, slug: venue.slug }] };
 }
 
-// ОБЩАЯ СВОДКА — регистрации, выручка, оценки. Кросс-точечная, с разбивкой по
+// ОБЩАЯ СВОДКА — регистрации, выручка. Кросс-точечная, с разбивкой по
 // точкам (чтобы при выборе «все» было видно каждую из 3 точек отдельно).
 staffAdminRouter.get(
   "/summary",
@@ -105,10 +102,8 @@ staffAdminRouter.get(
       anonymousGuestSessionsCount,
       ordersCount,
       callsCount,
-      ratingsCount,
       paymentsCount,
       revenueAgg,
-      avgRatings,
     ] = await Promise.all([
       prisma.user.count({
         where: {
@@ -139,9 +134,6 @@ staffAdminRouter.get(
       prisma.staffCall.count({
         where: { ...dateWhere("createdAt", from), table: { venueId: { in: venueIds } } },
       }),
-      prisma.rating.count({
-        where: { ...dateWhere("createdAt", from), table: { venueId: { in: venueIds } } },
-      }),
       prisma.paymentConfirmation.count({
         where: { ...dateWhere("createdAt", from), venueId: { in: venueIds } },
       }),
@@ -149,16 +141,12 @@ staffAdminRouter.get(
         where: { ...dateWhere("createdAt", from), venueId: { in: venueIds } },
         _sum: { amountCzk: true, tipCzk: true },
       }),
-      prisma.rating.aggregate({
-        where: { ...dateWhere("createdAt", from), table: { venueId: { in: venueIds } } },
-        _avg: { overall: true, food: true, drinks: true, hookah: true },
-      }),
     ]);
 
     // Per-venue breakdown so the "all venues" view shows each point separately.
     const byVenue = await Promise.all(
       scope.venues.map(async (venue) => {
-        const [regCount, venueRevenue, venueRatings] = await Promise.all([
+        const [regCount, venueRevenue] = await Promise.all([
           prisma.user.count({
             where: {
               ...dateWhere("createdAt", from),
@@ -169,11 +157,6 @@ staffAdminRouter.get(
             where: { ...dateWhere("createdAt", from), venueId: venue.id },
             _sum: { amountCzk: true },
           }),
-          prisma.rating.aggregate({
-            where: { ...dateWhere("createdAt", from), table: { venueId: venue.id } },
-            _avg: { overall: true },
-            _count: { _all: true },
-          }),
         ]);
 
         return {
@@ -183,8 +166,6 @@ staffAdminRouter.get(
           shortName: venueShortNameBySlug(venue.slug),
           usersCount: regCount,
           revenueCzk: venueRevenue._sum.amountCzk ?? 0,
-          ratingsCount: venueRatings._count._all,
-          avgOverall: venueRatings._avg.overall ?? null,
         };
       })
     );
@@ -200,15 +181,10 @@ staffAdminRouter.get(
         anonymousGuestSessionsCount,
         ordersCount,
         callsCount,
-        ratingsCount,
         paymentsCount,
         totalRevenueCzk: revenueAgg._sum.amountCzk ?? 0,
         // Tips are reported separately and never mixed into revenue.
         totalTipsCzk: revenueAgg._sum.tipCzk ?? 0,
-        avgOverall: avgRatings._avg.overall ?? null,
-        avgFood: avgRatings._avg.food ?? null,
-        avgDrinks: avgRatings._avg.drinks ?? null,
-        avgHookah: avgRatings._avg.hookah ?? null,
         byVenue,
       },
     });

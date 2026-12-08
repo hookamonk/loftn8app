@@ -1,15 +1,16 @@
+import "dotenv/config";
 import { PrismaClient } from "@prisma/client";
 import bcrypt from "bcryptjs";
+import { ADMIN_PASSWORD_MIN_LENGTH, adminPasswordFromEnv } from "./staffAccounts";
 
 /**
  * Create (or reset) the single global ADMIN account WITHOUT running the full
  * seed. Use this on deploy so admin access appears without touching the live
- * menu, tables, or staff (the full seed re-imports the menu and would clobber
- * any edits made from the admin panel).
+ * tables or staff (the full seed is for a fresh development database only).
  *
- * Credentials come from env, with safe defaults:
+ * Credentials come from env:
  *   STAFF_ADMIN_USERNAME (default "admin")
- *   STAFF_ADMIN_PASSWORD (default "admin_1234")
+ *   STAFF_ADMIN_PASSWORD (required, at least 12 characters — no default)
  *
  * Run:  npm run admin:create   (in the server/ directory, e.g. Render Shell)
  */
@@ -17,7 +18,12 @@ const prisma = new PrismaClient();
 
 async function main() {
   const username = process.env.STAFF_ADMIN_USERNAME || "admin";
-  const password = process.env.STAFF_ADMIN_PASSWORD || "admin_1234";
+  // The password is always the one given explicitly — an existing admin's
+  // password is never replaced by a default.
+  const password = adminPasswordFromEnv();
+  if (!password) {
+    throw new Error(`STAFF_ADMIN_PASSWORD is required (at least ${ADMIN_PASSWORD_MIN_LENGTH} characters).`);
+  }
 
   // Prefer Žižkov as the admin's home branch (matches the login default);
   // fall back to any active venue so this never fails on a fresh DB.

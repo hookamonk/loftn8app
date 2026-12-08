@@ -5,7 +5,11 @@ import { useRouter, usePathname } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   staffLogout,
+  getCurrentShift,
   getStaffSummary,
+  isNoShift,
+  joinShift,
+  notifyStaffUnauthorized,
   type FetchOpts,
   type StaffOpenAlert,
   type StaffSummary,
@@ -14,11 +18,13 @@ import { useStaffSession } from "@/providers/staffSession";
 import { usePolling } from "@/lib/usePolling";
 import { useStaffPushEvents } from "@/lib/useStaffPushEvents";
 import { useStaffEvents } from "@/lib/useStaffEvents";
-import { fireInAppAlert, armAudio, isAlertKind, isAudioArmed, type StaffAlertKind } from "@/lib/staffAlerts";
+import { fireInAppAlert, isAlertKind, type StaffAlertKind } from "@/lib/staffAlerts";
+import { HEARD_TTL_MS, REMINDER_MERGE_MS, useArmedSound, useQueuedSounds, type QueuedSound } from "@/lib/useAlertSounds";
 import { refreshScreens } from "@/lib/staffScreenRefresh";
+import { shortVenueName } from "@/lib/venue";
 import { isOwnAlert } from "@/lib/staffOwnAlerts";
 import { unsubscribePushOnLogout } from "@/lib/staffPush";
-import { subscribeStaffLiveSync } from "@/lib/staffLiveSync";
+import { emitStaffLiveSync, subscribeStaffLiveSync } from "@/lib/staffLiveSync";
 import { roleLabel } from "@/lib/staffRoles";
 import type { MenuSection } from "@/types";
 
@@ -26,22 +32,6 @@ type NavItem = { href: string; label: string; badge?: number; exact?: boolean };
 
 // The same event by live channel and by push: one sound.
 const SAME_EVENT_MS = 15_000;
-// Two "not accepted" reminders closer than this: one sound.
-const REMINDER_MERGE_MS = 45_000;
-// An alert waits for its order / call / bill to be on screen at most this
-// long; if the data can't be fetched, it sounds anyway.
-const SOUND_WAIT_MAX_MS = 3000;
-const HEARD_TTL_MS = 15 * 60_000;
-
-type PendingSound = {
-  kind: StaffAlertKind;
-  tag: string | undefined;
-  table: string | null;
-  // HOOKAH plays the hookah tune.
-  station: MenuSection | null;
-  at: number;
-  timer: number;
-};
 
 function NavTab({ item, active }: { item: NavItem; active: boolean }) {
   const badge = item.badge ?? 0;
@@ -63,9 +53,56 @@ function NavTab({ item, active }: { item: NavItem; active: boolean }) {
   );
 }
 
-function shortVenueName(name?: string | null) {
-  if (!name) return "";
-  return name.replace(/^(LOFT\s*№\s*8|LoftN8|Loft N8|LOFT N8)\s*/i, "").trim();
+// «Входить в смену автоматически»: a staff member who isn't in the open shift
+// yet joins it by themselves — once per shift per device session. Runs here,
+// on every floor screen, not only on «Смена» (station tablets never get this
+// shell, so nothing changes for them).
+const autoJoinTried = new Set<string>();
+
+function claimAutoJoin(key: string) {
+  if (autoJoinTried.has(key)) return false;
+  autoJoinTried.add(key);
+  try {
+    if (window.sessionStorage.getItem(key) === "1") return false;
+    window.sessionStorage.setItem(key, "1");
+  } catch {
+    // storage blocked — the in-memory set still keeps it to one try
+  }
+  return true;
+}
+
+function releaseAutoJoin(key: string) {
+  autoJoinTried.delete(key);
+  try {
+    window.sessionStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
+/** Silent join (no button, no toast); the open screen then refreshes («В смене»). */
+function autoJoinShift(shiftId: string | undefined, staff: { id: string; role: string } | null) {
+  if (!shiftId || !staff || staff.role === "ADMIN") return;
+  const key = `loftn8AutoJoin:${shiftId}:${staff.id}`;
+  if (!claimAutoJoin(key)) return;
+  void (async () => {
+    const current = await getCurrentShift();
+    if (!current.ok) {
+      // No connection: try again with the next summary.
+      if (current.status === 0 || current.status >= 500) releaseAutoJoin(key);
+      return;
+    }
+    const shift = current.data.shift;
+    // Closed meanwhile, or already in it (opened it, joined earlier).
+    if (!shift || (shift.participants ?? []).some((p) => p.staffId === staff.id)) return;
+
+    const r = await joinShift();
+    if (r.ok) {
+      emitStaffLiveSync("shift-joined");
+      return;
+    }
+    if (r.status === 0 || r.status >= 500) releaseAutoJoin(key);
+  })();
 }
 
 export function StaffShell({ children }: { children: React.ReactNode }) {
@@ -75,10 +112,16 @@ export function StaffShell({ children }: { children: React.ReactNode }) {
 
   const [summary, setSummary] = useState<StaffSummary | null>(null);
   const [noShift, setNoShift] = useState(false);
+  // The summary poll reads the signed-in account from here (auto-join).
+  const staffRef = useRef(staff);
+  useEffect(() => {
+    staffRef.current = staff;
+  }, [staff]);
 
   const onLogout = async () => {
-    // Drop this device's push subscription so a shared phone doesn't keep
-    // receiving this venue's notifications after sign-out.
+    // Detach this device from the account (on the server) so a shared phone
+    // doesn't keep receiving its notifications after sign-out; the browser
+    // keeps its subscription for whoever signs in next.
     await unsubscribePushOnLogout();
     await staffLogout();
     clear();
@@ -89,23 +132,7 @@ export function StaffShell({ children }: { children: React.ReactNode }) {
   // Android), otherwise at the next tap. iPhone switches it off whenever the
   // app goes to the background, so every tap and every return re-arms it, and
   // a bar says so while it is off.
-  const [soundOn, setSoundOn] = useState(true);
-  useEffect(() => {
-    const sync = () => setSoundOn(isAudioArmed());
-    const prime = () => void armAudio().then(sync);
-    const onVisible = () => {
-      if (document.visibilityState === "visible") prime();
-    };
-    window.addEventListener("pointerdown", prime);
-    document.addEventListener("visibilitychange", onVisible);
-    const timer = window.setInterval(sync, 3000);
-    prime();
-    return () => {
-      window.removeEventListener("pointerdown", prime);
-      document.removeEventListener("visibilitychange", onVisible);
-      window.clearInterval(timer);
-    };
-  }, []);
+  const { soundOn, rearm } = useArmedSound(true);
 
   const isAdmin = staff?.role === "ADMIN";
   const isManager = staff?.role === "MANAGER";
@@ -123,7 +150,6 @@ export function StaffShell({ children }: { children: React.ReactNode }) {
   const lastReminderRef = useRef(0);
   // Open alerts the previous summary listed; null until the first one.
   const knownAlertsRef = useRef<Set<string> | null>(null);
-  const pendingRef = useRef<PendingSound[]>([]);
   const refreshNowRef = useRef<() => void>(() => {});
 
   // While the screen is off the lock-screen notification does the job.
@@ -139,40 +165,9 @@ export function StaffShell({ children }: { children: React.ReactNode }) {
     []
   );
 
-  const queueSound = useCallback(
-    (kind: StaffAlertKind, tag: string | undefined, table: string | null, station: MenuSection | null) => {
-      if (document.visibilityState !== "visible") return;
-      const entry: PendingSound = { kind, tag, table, station, at: Date.now(), timer: 0 };
-      entry.timer = window.setTimeout(() => {
-        pendingRef.current = pendingRef.current.filter((p) => p !== entry);
-        sound(kind, tag, table, station);
-      }, SOUND_WAIT_MAX_MS);
-      pendingRef.current.push(entry);
-    },
-    [sound]
-  );
-
-  /** Sound the alerts that a refresh started at `startedAt` has put on screen. */
-  const flushSounds = useCallback(
-    (startedAt: number) => {
-      const due = pendingRef.current.filter((p) => p.at <= startedAt);
-      if (due.length === 0) return;
-      pendingRef.current = pendingRef.current.filter((p) => p.at > startedAt);
-      for (const p of due) {
-        window.clearTimeout(p.timer);
-        sound(p.kind, p.tag, p.table, p.station);
-      }
-    },
-    [sound]
-  );
-
-  useEffect(
-    () => () => {
-      for (const p of pendingRef.current) window.clearTimeout(p.timer);
-      pendingRef.current = [];
-    },
-    []
-  );
+  // An alert sounds together with its data (see useQueuedSounds).
+  const playQueued = useCallback((p: QueuedSound) => sound(p.kind, p.tag, p.table, p.station), [sound]);
+  const { queueSound, flushSounds } = useQueuedSounds(playQueued);
 
   const pruneHeard = useCallback((at: number) => {
     for (const [key, ts] of heardRef.current) if (at - ts > HEARD_TTL_MS) heardRef.current.delete(key);
@@ -239,16 +234,23 @@ export function StaffShell({ children }: { children: React.ReactNode }) {
 
       const r = await getStaffSummary(opts);
       if (!r.ok) {
-        if (r.status === 409) {
+        if (isNoShift(r)) {
           // No open shift — surface it instead of silently showing zeros, so
           // staff understand why nothing appears.
           setNoShift(true);
           setSummary({ newOrders: 0, newCalls: 0, pendingPayments: 0 });
           // Whatever shows up once the shift opens is new.
           if (!knownAlertsRef.current) knownAlertsRef.current = new Set();
+          return;
+        }
+        // The login belongs to another venue: to the login screen (a 401 is
+        // already reported by staffApi itself).
+        if (r.status === 409 && r.code === "STAFF_BRANCH_MISMATCH") {
+          notifyStaffUnauthorized();
+          return;
         }
         // Network/server failure — signal the poller so it backs off.
-        if (r.status === undefined || r.status >= 500) {
+        if (r.status === 0 || r.status >= 500) {
           throw new Error(r.error || "SUMMARY_FAILED");
         }
         return;
@@ -257,6 +259,8 @@ export function StaffShell({ children }: { children: React.ReactNode }) {
       setNoShift(false);
       setSummary(r.data);
       noticeAlerts(r.data.alerts);
+      // A shift is open: join it if this account isn't in it yet.
+      autoJoinShift(r.data.shift?.id, staffRef.current);
     },
     [isAdmin, noticeAlerts]
   );
@@ -264,6 +268,8 @@ export function StaffShell({ children }: { children: React.ReactNode }) {
   const { tick } = usePolling(() => loadSummary(), {
     activeMs: 4000,
     idleMs: 12000,
+    // After a backend restart (deploy) the alerts are back within ~15 s.
+    maxBackoffMs: 15000,
     immediate: false,
     enabled: shouldPollSummary,
   });
@@ -383,7 +389,7 @@ export function StaffShell({ children }: { children: React.ReactNode }) {
         {!isAdmin && !soundOn ? (
           <button
             type="button"
-            onClick={() => void armAudio().then(() => setSoundOn(isAudioArmed()))}
+            onClick={rearm}
             className="mt-3 h-9 w-full rounded-xl bg-amber-400 text-sm font-semibold text-black"
           >
             Звук выключен — коснитесь, чтобы включить

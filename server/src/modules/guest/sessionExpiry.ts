@@ -1,14 +1,9 @@
 import { env } from "../../config/env";
 import { prisma } from "../../db/prisma";
-import { latestLegacyPaymentCutoff, paidQtyByOrderItemId } from "../payments/paymentAllocation";
+import { unpaidLines } from "../payments/paymentAllocation";
 
 const SESSION_AUTO_END_AFTER_INACTIVITY_MS =
   env.GUEST_SESSION_AUTO_END_AFTER_PAYMENT_MINUTES * 60 * 1000;
-
-// Longer grace once the guest explicitly chose to stay after paying: they get
-// this long to place a new order before the table is freed anyway.
-const SESSION_AUTO_END_AFTER_STAY_MS =
-  env.GUEST_SESSION_STAY_GRACE_MINUTES * 60 * 1000;
 
 // PERFORMANCE: the closure sweep is ~7 queries. It runs on every authenticated
 // guest request (and per session on the staff /tables poll), so we throttle it
@@ -61,26 +56,7 @@ function remainingUnpaidQty(params: {
     confirmation?: { itemsJson?: unknown; createdAt?: Date | null } | null;
   }>;
 }) {
-  const legacyCutoff = latestLegacyPaymentCutoff(params.payments);
-  const paidQtyMap = paidQtyByOrderItemId(params.payments);
-
-  return params.orders
-    .filter((order) => {
-      if (order.status === "CANCELLED") return false;
-      if (!legacyCutoff) return true;
-      return new Date(order.createdAt).getTime() > legacyCutoff;
-    })
-    .reduce(
-      (sum, order) =>
-        sum +
-        order.items.reduce(
-          // A free line (a side punched to a dish, 0 Kč) is never owed.
-          (itemSum, item) =>
-            item.priceCzk <= 0 ? itemSum : itemSum + Math.max(item.qty - (paidQtyMap.get(item.id) ?? 0), 0),
-          0
-        ),
-      0
-    );
+  return unpaidLines(params.orders, params.payments).reduce((sum, line) => sum + line.qty, 0);
 }
 
 export async function getGuestSessionClosureState(
@@ -116,7 +92,6 @@ export async function getGuestSessionClosureState(
   const sessionRow = await prisma.guestSession.findUnique({
     where: { id: sessionId },
     select: {
-      stayOptIn: true,
       tableId: true,
       shiftId: true,
       table: { select: { venueId: true } },
@@ -135,7 +110,7 @@ export async function getGuestSessionClosureState(
         }
       : { sessionId };
 
-  const [latestOrder, latestCall, latestPayment, latestRating, pendingPaymentsCount, confirmedPayments, orders] =
+  const [latestOrder, latestCall, latestPayment, pendingPaymentsCount, confirmedPayments, orders] =
     await Promise.all([
       prisma.order.findFirst({
         where: scope,
@@ -148,11 +123,6 @@ export async function getGuestSessionClosureState(
         select: { id: true, createdAt: true },
       }),
       prisma.paymentRequest.findFirst({
-        where: scope,
-        orderBy: { createdAt: "desc" },
-        select: { id: true, createdAt: true },
-      }),
-      prisma.rating.findFirst({
         where: scope,
         orderBy: { createdAt: "desc" },
         select: { id: true, createdAt: true },
@@ -196,7 +166,6 @@ export async function getGuestSessionClosureState(
     latestOrder?.createdAt,
     latestCall?.createdAt,
     latestPayment?.createdAt,
-    latestRating?.createdAt,
   ].filter((value): value is Date => Boolean(value));
 
   const lastActivityAt = activityPoints.reduce<Date>(
@@ -215,7 +184,6 @@ export async function getGuestSessionClosureState(
     orders,
     payments: confirmedPayments,
   });
-  const stayOptIn = Boolean(sessionRow?.stayOptIn);
   const billFullyPaid = pendingPaymentsCount === 0 && unpaidQty === 0;
   // Nothing owed → staff may free the table by hand.
   const eligible = billFullyPaid;
@@ -227,11 +195,7 @@ export async function getGuestSessionClosureState(
   // simply reading the menu would be thrown off the table after the grace
   // period — before they ever got to call a waiter. The payment must also be
   // one made during this guest's visit, not an earlier party's at the table.
-  //
-  // Choosing "stay" does not keep the session open forever either; it only
-  // grants a longer grace to place the next order.
   const autoEndEligible = paidDuringVisit && billFullyPaid;
-  const graceMs = stayOptIn ? SESSION_AUTO_END_AFTER_STAY_MS : SESSION_AUTO_END_AFTER_INACTIVITY_MS;
 
   return {
     eligible,
@@ -239,11 +203,10 @@ export async function getGuestSessionClosureState(
     hasConfirmedPayment,
     pendingPaymentsCount,
     unpaidQty,
-    stayOptIn,
     billFullyPaid,
     lastActivityAt,
     autoEndsAt: autoEndEligible
-      ? new Date(lastActivityAt.getTime() + graceMs)
+      ? new Date(lastActivityAt.getTime() + SESSION_AUTO_END_AFTER_INACTIVITY_MS)
       : null,
   };
 }

@@ -73,6 +73,8 @@ type AttachedSession = {
   id: string;
   shiftId: string | null;
   table: { venueId: number };
+  /** Whether the venue has an open shift right now (shiftId is then that one). */
+  shiftOpen: boolean;
 };
 
 /**
@@ -99,13 +101,26 @@ export async function attachSessionToActiveShiftIfNeeded(
 
   const activeShift = await getOpenShift(session.table.venueId, { fresh: true });
 
-  if (!activeShift) return session;
-  if (session.shiftId === activeShift.id) return session;
+  if (!activeShift) return { ...session, shiftOpen: false };
+  if (session.shiftId === activeShift.id) return { ...session, shiftOpen: true };
 
   await prisma.guestSession.update({
     where: { id: session.id },
     data: { shiftId: activeShift.id },
   });
 
-  return { ...session, shiftId: activeShift.id };
+  return { ...session, shiftId: activeShift.id, shiftOpen: true };
+}
+
+/**
+ * The same, for a guest action staff must see (a call, a bill): with no open
+ * shift it would be invisible on every staff screen (and a bill would span the
+ * table's whole history), so it is refused instead.
+ */
+export async function attachSessionToOpenShiftOrThrow(sessionId: string) {
+  const session = await attachSessionToActiveShiftIfNeeded(sessionId);
+  if (!session.shiftOpen || !session.shiftId) {
+    throw new HttpError(409, "SHIFT_NOT_OPEN", "No active shift");
+  }
+  return { ...session, shiftId: session.shiftId };
 }

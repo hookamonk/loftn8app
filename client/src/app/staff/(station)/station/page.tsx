@@ -21,7 +21,6 @@ import { usePolling } from "@/lib/usePolling";
 import { useStaffEvents } from "@/lib/useStaffEvents";
 import { useStaffPushEvents } from "@/lib/useStaffPushEvents";
 import {
-  armAudio,
   fireInAppAlert,
   isAlertKind,
   isAudioArmed,
@@ -29,6 +28,8 @@ import {
   type StaffAlertKind,
 } from "@/lib/staffAlerts";
 import { unsubscribePushOnLogout } from "@/lib/staffPush";
+import { HEARD_TTL_MS, REMINDER_MERGE_MS, useArmedSound, useQueuedSounds, type QueuedSound } from "@/lib/useAlertSounds";
+import { shortVenueName } from "@/lib/venue";
 import { stationScreenTitle, stationSectionsOfRole } from "@/lib/staffRoles";
 import type { MenuSection } from "@/types";
 import { TicketCard } from "@/components/staff/TicketCard";
@@ -68,14 +69,8 @@ type WakeLockSentinelLike = {
 // reminder is the fallback for when that reminder does not arrive, so it
 // waits a bit longer and never doubles a server reminder.
 const FALLBACK_REMINDER_MS = 165_000;
-// Two reminders closer than this make one sound.
-const REMINDER_MERGE_MS = 45_000;
 // A cancellation heard from the server covers what the refresh sees this long.
 const CANCEL_MATCH_MS = 30_000;
-const HEARD_TTL_MS = 15 * 60_000;
-// A server alert waits for its order to be on screen; if the data can't be
-// fetched this fast, it sounds anyway — an order must never go unheard.
-const SOUND_WAIT_MAX_MS = 3000;
 
 /** The ticket / call id inside a server alert tag. */
 function idFromTag(tag: string | null | undefined, prefix: string) {
@@ -178,7 +173,8 @@ export default function StaffStationPage() {
   const [stationCall, setStationCall] = useState<StationCallState>(null);
   const [calling, setCalling] = useState(false);
   const [etaTarget, setEtaTarget] = useState<EtaTarget | null>(null);
-  const [soundOn, setSoundOn] = useState(() => isAudioArmed());
+  // Sound on at once where allowed, else at the next tap (see useArmedSound).
+  const { soundOn, rearm } = useArmedSound(isAudioArmed);
   const [now, setNow] = useState(() => Date.now());
 
   useScreenWakeLock();
@@ -190,27 +186,8 @@ export default function StaffStationPage() {
   }, []);
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      setNow(Date.now());
-      setSoundOn(isAudioArmed());
-    }, 3000);
-    // Any tap re-arms sound (iOS suspends it after the app was in background).
-    const prime = () => void armAudio().then(() => setSoundOn(isAudioArmed()));
-    // Back on screen after sleep or another app: re-arm right away, Android
-    // allows it without a tap once the app has been tapped before.
-    const onVisible = () => {
-      if (document.visibilityState === "visible") prime();
-    };
-    window.addEventListener("pointerdown", prime);
-    document.addEventListener("visibilitychange", onVisible);
-    // Try right away too: where the browser allows sound without a tap (an
-    // installed app, a site used every day) the banner never shows up.
-    prime();
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener("pointerdown", prime);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
+    const timer = window.setInterval(() => setNow(Date.now()), 3000);
+    return () => window.clearInterval(timer);
   }, []);
 
   /* ---- one gate for every sound: live channel, push and the refresh ---- */
@@ -245,54 +222,13 @@ export default function StaffStationPage() {
     []
   );
 
-  // Server alerts waiting for the refresh that puts their order on screen.
-  const pendingRef = useRef<
-    Array<{
-      kind: StaffAlertKind;
-      tag: string | undefined;
-      table: string | null;
-      station: MenuSection | null;
-      at: number;
-      timer: number;
-    }>
-  >([]);
-
-  const queueSound = useCallback(
-    (kind: StaffAlertKind, tag: string | undefined, table: string | null, station: MenuSection | null) => {
-      if (document.visibilityState !== "visible") return;
-      const at = Date.now();
-      const entry = { kind, tag, table, station, at, timer: 0 };
-      entry.timer = window.setTimeout(() => {
-        pendingRef.current = pendingRef.current.filter((p) => p !== entry);
-        sound(kind, tag, table, stationOf(kind, tag, station));
-      }, SOUND_WAIT_MAX_MS);
-      pendingRef.current.push(entry);
-    },
+  // Server alerts wait for the refresh that puts their order on screen; the
+  // order then says whether this is a hookah.
+  const playQueued = useCallback(
+    (p: QueuedSound) => sound(p.kind, p.tag, p.table, stationOf(p.kind, p.tag, p.station)),
     [sound, stationOf]
   );
-
-  /** Sound the alerts that this refresh (started at `startedAt`) has put on screen. */
-  const flushSounds = useCallback(
-    (startedAt: number) => {
-      const due = pendingRef.current.filter((p) => p.at <= startedAt);
-      if (due.length === 0) return;
-      pendingRef.current = pendingRef.current.filter((p) => p.at > startedAt);
-      for (const p of due) {
-        window.clearTimeout(p.timer);
-        // The order is on screen now: it says whether this is a hookah.
-        sound(p.kind, p.tag, p.table, stationOf(p.kind, p.tag, p.station));
-      }
-    },
-    [sound, stationOf]
-  );
-
-  useEffect(
-    () => () => {
-      for (const p of pendingRef.current) window.clearTimeout(p.timer);
-      pendingRef.current = [];
-    },
-    []
-  );
+  const { queueSound, flushSounds } = useQueuedSounds(playQueued);
 
   const pruneHeard = useCallback((at: number) => {
     for (const [key, ts] of heardRef.current) if (at - ts > HEARD_TTL_MS) heardRef.current.delete(key);
@@ -724,7 +660,7 @@ export default function StaffStationPage() {
         <header className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="text-[11px] tracking-[0.18em] text-white/40">
-              LOFT№8 · {staff?.venueName?.replace(/^LOFT№8\s*/i, "") ?? ""}
+              LOFT№8 · {shortVenueName(staff?.venueName)}
             </div>
             <h1 className="text-2xl font-bold">{stationScreenTitle(staff?.role)}</h1>
           </div>
@@ -754,7 +690,7 @@ export default function StaffStationPage() {
         {!soundOn ? (
           <button
             type="button"
-            onClick={() => void armAudio().then(() => setSoundOn(isAudioArmed()))}
+            onClick={rearm}
             className="mt-3 h-12 w-full rounded-xl bg-amber-400 text-base font-semibold text-black"
           >
             Коснитесь экрана, чтобы включить звук

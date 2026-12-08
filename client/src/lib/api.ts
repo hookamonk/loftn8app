@@ -1,5 +1,6 @@
-import { ensureBackendWarm } from "@/lib/backendWarmup";
+import { ensureBackendWarm, markBackendWarm } from "@/lib/backendWarmup";
 import { getVenueSlug } from "@/lib/venue";
+import { RETRYABLE_STATUS, getRequestKey, retryDelay, sleep, withNoStoreQuery } from "@/lib/http";
 
 const API = "/api";
 
@@ -7,7 +8,9 @@ type FetchOptions = Omit<RequestInit, "headers"> & {
   headers?: Record<string, string>;
 };
 
-const RETRYABLE_STATUS = new Set([502, 503, 504]);
+// A read that hangs (lost packet on venue Wi-Fi) is cut off and retried — it
+// must never freeze a screen until the browser gives up on its own (~30 s+).
+const GET_TIMEOUT_MS = 8000;
 
 /**
  * A failed API call. `message` is the server's text (screens that only show it
@@ -34,33 +37,6 @@ export function errorText(error: unknown) {
 
 const inFlightGetRequests = new Map<string, Promise<unknown>>();
 
-function retryDelay(attempt: number) {
-  return Math.min(1200 * attempt, 4000);
-}
-
-function sleep(ms: number) {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
-}
-
-function requestKey(url: string, options: FetchOptions, venueSlug?: string) {
-  const headers = {
-    "Content-Type": "application/json",
-    ...(venueSlug ? { "X-Venue-Slug": venueSlug } : {}),
-    ...(options.headers ?? {}),
-  };
-
-  return JSON.stringify({
-    url,
-    method: "GET",
-    headers: Object.entries(headers).sort(([left], [right]) => left.localeCompare(right)),
-  });
-}
-
-function withNoStoreQuery(url: string) {
-  const separator = url.includes("?") ? "&" : "?";
-  return `${url}${separator}__ts=${Date.now()}`;
-}
-
 export async function api<T>(path: string, options: FetchOptions = {}): Promise<T> {
   const base = API.replace(/\/$/, "");
   const baseUrl = `${base}${path.startsWith("/") ? path : `/${path}`}`;
@@ -74,7 +50,7 @@ export async function api<T>(path: string, options: FetchOptions = {}): Promise<
   }
 
   if (method === "GET") {
-    const key = requestKey(baseUrl, options, venueSlug);
+    const key = getRequestKey(baseUrl, options.headers, venueSlug);
     const existing = inFlightGetRequests.get(key) as Promise<T> | undefined;
     if (existing) {
       return existing;
@@ -101,13 +77,22 @@ async function performRequest<T>(
   maxAttempts: number,
   venueSlug?: string
 ): Promise<T> {
+  const isGet = String(options.method ?? "GET").toUpperCase() === "GET";
   let lastError: Error | null = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    // Reads only: a hung read is cut off and retried. A write is never cut off
+    // (it may already have reached the server).
+    const timeout = isGet && !options.signal ? new AbortController() : null;
+    const timer = timeout ? window.setTimeout(() => timeout.abort(), GET_TIMEOUT_MS) : null;
+
+    let res: Response;
+    let data: unknown;
     try {
-      const requestUrl = options.method && String(options.method).toUpperCase() !== "GET" ? url : withNoStoreQuery(url);
-      const res = await fetch(requestUrl, {
+      const requestUrl = isGet ? withNoStoreQuery(url) : url;
+      res = await fetch(requestUrl, {
         ...options,
+        ...(timeout ? { signal: timeout.signal } : {}),
         cache: "no-store",
         headers: {
           "Content-Type": "application/json",
@@ -120,31 +105,45 @@ async function performRequest<T>(
       });
 
       const contentType = res.headers.get("content-type") || "";
-      const data = contentType.includes("application/json") ? await res.json() : await res.text();
-
-      if (!res.ok) {
-        const body = typeof data === "object" && data ? (data as { message?: unknown; error?: unknown }) : null;
-        const msg = body && "message" in body ? String(body.message) : `HTTP ${res.status}`;
-        const code = body && typeof body.error === "string" ? body.error : null;
-
-        if (attempt < maxAttempts && RETRYABLE_STATUS.has(res.status)) {
-          await sleep(retryDelay(attempt));
-          continue;
-        }
-
-        throw new ApiError(msg, code, res.status);
-      }
-
-      return data as T;
+      data = contentType.includes("application/json") ? await res.json() : await res.text();
     } catch (error) {
-      lastError = error instanceof Error ? error : new Error("Request failed");
+      // No answer at all: network down, or the read was cut off.
+      const timedOut = Boolean(timeout?.signal.aborted);
+      lastError = new ApiError(
+        timedOut ? "Request timed out" : error instanceof Error && error.message ? error.message : "Request failed",
+        timedOut ? "TIMEOUT" : "NETWORK_ERROR",
+        0
+      );
 
       if (attempt < maxAttempts) {
-        await sleep(retryDelay(attempt));
+        // A cut-off read is retried right away; a real network error waits a bit.
+        await sleep(timedOut ? 150 : retryDelay(attempt));
         continue;
       }
       break;
+    } finally {
+      if (timer !== null) window.clearTimeout(timer);
     }
+
+    if (!res.ok) {
+      const body = typeof data === "object" && data ? (data as { message?: unknown; error?: unknown }) : null;
+      const msg = body && "message" in body ? String(body.message) : `HTTP ${res.status}`;
+      const code = body && typeof body.error === "string" ? body.error : null;
+      const apiError = new ApiError(msg, code, res.status);
+
+      // Only a sleeping / restarting backend is worth another try (reads only);
+      // any other answer (4xx) is final and goes straight to the screen.
+      if (attempt < maxAttempts && RETRYABLE_STATUS.has(res.status)) {
+        lastError = apiError;
+        await sleep(retryDelay(attempt));
+        continue;
+      }
+
+      throw apiError;
+    }
+
+    markBackendWarm();
+    return data as T;
   }
 
   throw lastError ?? new Error("Request failed");

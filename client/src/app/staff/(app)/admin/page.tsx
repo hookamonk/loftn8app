@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import {
+  ADMIN_VENUES_WITH_ALL,
   getAdminSummary,
   type AdminSummary,
   type AdminRange,
@@ -9,12 +10,7 @@ import {
 } from "@/lib/staffApi";
 import { useStaffSession } from "@/providers/staffSession";
 
-const VENUES: Array<{ key: AdminVenueScope; label: string }> = [
-  { key: "all", label: "Все точки" },
-  { key: "zizkov", label: "Žižkov" },
-  { key: "garden", label: "Garden" },
-  { key: "nekazanka", label: "Nekázanka" },
-];
+const VENUES = ADMIN_VENUES_WITH_ALL;
 
 const RANGES: Array<{ key: AdminRange; label: string }> = [
   { key: "today", label: "День" },
@@ -25,10 +21,6 @@ const RANGES: Array<{ key: AdminRange; label: string }> = [
 
 function money(czk: number) {
   return `${Math.round(czk).toLocaleString("cs-CZ")} Kč`;
-}
-
-function rating(value: number | null) {
-  return value == null ? "—" : value.toFixed(2);
 }
 
 function Segmented<T extends string>({
@@ -155,24 +147,11 @@ export default function StaffAdminStatsPage() {
               }
             />
             <StatCard
-              title="Средняя оценка"
-              value={rating(data.avgOverall)}
-              hint={`отзывов: ${data.ratingsCount}`}
-            />
-            <StatCard
               title="Сессии гостей"
               value={String(data.guestSessionsCount)}
               hint={`с аккаунтом: ${data.registeredGuestSessionsCount} · без: ${data.anonymousGuestSessionsCount}`}
             />
-          </div>
-
-          <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-            <StatCard title="Заказы" value={String(data.ordersCount)} />
-            <StatCard title="Вызовы" value={String(data.callsCount)} />
-            <StatCard
-              title="Оценки: еда / напитки / кальян"
-              value={`${rating(data.avgFood)} / ${rating(data.avgDrinks)} / ${rating(data.avgHookah)}`}
-            />
+            <StatCard title="Заказы" value={String(data.ordersCount)} hint={`вызовов: ${data.callsCount}`} />
           </div>
 
           <div className="rounded-[24px] border border-white/10 bg-white/[0.04] p-5">
@@ -184,8 +163,6 @@ export default function StaffAdminStatsPage() {
                     <th className="px-3 py-2 font-medium">Точка</th>
                     <th className="px-3 py-2 text-right font-medium">Регистрации</th>
                     <th className="px-3 py-2 text-right font-medium">Выручка</th>
-                    <th className="px-3 py-2 text-right font-medium">Ср. оценка</th>
-                    <th className="px-3 py-2 text-right font-medium">Отзывы</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -194,8 +171,6 @@ export default function StaffAdminStatsPage() {
                       <td className="px-3 py-2.5 font-semibold text-white">{v.shortName}</td>
                       <td className="px-3 py-2.5 text-right">{v.usersCount}</td>
                       <td className="px-3 py-2.5 text-right">{money(v.revenueCzk)}</td>
-                      <td className="px-3 py-2.5 text-right">{rating(v.avgOverall)}</td>
-                      <td className="px-3 py-2.5 text-right text-white/60">{v.ratingsCount}</td>
                     </tr>
                   ))}
                 </tbody>

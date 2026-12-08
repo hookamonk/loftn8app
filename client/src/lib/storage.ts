@@ -10,10 +10,18 @@ export const storage = {
   },
   set(key: string, value: unknown) {
     if (typeof window === "undefined") return;
-    localStorage.setItem(key, JSON.stringify(value));
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch {
+      // storage blocked or full (private mode) — the app keeps working without it
+    }
   },
   del(key: string) {
     if (typeof window === "undefined") return;
-    localStorage.removeItem(key);
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // storage blocked — nothing to remove
+    }
   },
 };

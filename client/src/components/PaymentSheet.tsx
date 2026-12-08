@@ -43,6 +43,7 @@ export function PaymentSheet({
   onPick,
   onSelectAll,
   availablePointsCzk = 0,
+  pendingPointsCzk = 0,
   useLoyalty,
   onToggleLoyalty,
   items = [],
@@ -59,6 +60,8 @@ export function PaymentSheet({
   onPick: (m: "CARD" | "CASH") => void;
   onSelectAll?: () => void;
   availablePointsCzk?: number;
+  /** Cashback earned but usable only from tomorrow (the feed's loyalty.pendingCzk). */
+  pendingPointsCzk?: number;
   useLoyalty: boolean;
   onToggleLoyalty: (next: boolean) => void;
   items?: Array<{
@@ -267,11 +270,11 @@ export function PaymentSheet({
                 </div>
                 <div className="mt-1 text-xs opacity-75">{isCz ? `${availablePointsCzk} Kč k dispozici` : `${availablePointsCzk} Kč available`}</div>
               </button>
-            ) : (
+            ) : pendingPointsCzk > 0 ? (
               <div className="mt-3 rounded-xl border border-white/10 bg-white/[0.04] px-4 py-3 text-sm text-white/55">
                 {isCz ? "Cashback bude dostupný po půlnoci" : "Cashback available after midnight"}
               </div>
-            )}
+            ) : null}
 
             <button
               disabled={selectedTotalCzk <= 0}

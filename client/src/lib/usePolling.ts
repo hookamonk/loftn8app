@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef } from "react";
 
 type PollingOptions = {
   enabled?: boolean;
@@ -8,6 +8,7 @@ type PollingOptions = {
   idleMs?: number;   // когда вкладка скрыта или офлайн
   immediate?: boolean;
   jitterMs?: number; // небольшой рандом, чтобы не было "шипов" запросов
+  maxBackoffMs?: number; // потолок паузы, пока опрос падает (по умолчанию 60 с)
 };
 
 export function usePolling(
@@ -20,17 +21,27 @@ export function usePolling(
     idleMs = 15000,
     immediate = true,
     jitterMs = 250,
+    maxBackoffMs = 60_000,
   } = opts;
 
+  // Timers outlive the render that set them: they always read the LIVE
+  // function and settings, never the ones of the render that scheduled them.
   const fnRef = useRef(fn);
-  fnRef.current = fn;
+  const settingsRef = useRef({ enabled, activeMs, idleMs, jitterMs, maxBackoffMs });
+  useEffect(() => {
+    fnRef.current = fn;
+    settingsRef.current = { enabled, activeMs, idleMs, jitterMs, maxBackoffMs };
+  });
 
+  // True only while the polling effect is mounted and enabled: an unmounted
+  // screen never schedules another request.
+  const aliveRef = useRef(false);
   const timerRef = useRef<number | null>(null);
   const inFlightRef = useRef(false);
   const rerunRequestedRef = useRef(false);
   const lastTickAtRef = useRef(0);
   const failuresRef = useRef(0);
-  const [isRunning, setIsRunning] = useState(false);
+  const tickRef = useRef<() => Promise<void>>(async () => {});
 
   const clear = useCallback(() => {
     if (timerRef.current !== null) {
@@ -40,31 +51,38 @@ export function usePolling(
   }, []);
 
   const getNextDelay = useCallback(() => {
+    const { activeMs: activeDelay, idleMs: idleDelay, maxBackoffMs: backoffCap } = settingsRef.current;
     const visible = typeof document !== "undefined" ? document.visibilityState === "visible" : true;
     const online = typeof navigator !== "undefined" ? navigator.onLine : true;
-    const base = visible && online ? activeMs : idleMs;
+    const base = visible && online ? activeDelay : idleDelay;
 
     // Exponential backoff while the poll keeps failing (e.g. server/network
     // down) so we don't hammer a dead endpoint. Resets on the first success.
     const fails = failuresRef.current;
     if (fails > 0) {
       const factor = 2 ** Math.min(fails, 4);
-      return Math.min(60_000, base * factor);
+      // The cap never makes a failing poll faster than a working one.
+      return Math.min(Math.max(backoffCap, base), base * factor);
     }
 
     return base;
-  }, [activeMs, idleMs]);
+  }, []);
 
-  const schedule = useCallback((ms: number) => {
-    clear();
-    const jitter = Math.floor(Math.random() * jitterMs);
-    timerRef.current = window.setTimeout(() => {
-      void tick();
-    }, ms + jitter);
-  }, [clear, jitterMs]);
+  const schedule = useCallback(
+    (ms: number) => {
+      clear();
+      if (!aliveRef.current || !settingsRef.current.enabled) return;
+      const jitter = Math.floor(Math.random() * settingsRef.current.jitterMs);
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        void tickRef.current();
+      }, ms + jitter);
+    },
+    [clear]
+  );
 
   const tick = useCallback(async () => {
-    if (!enabled) return;
+    if (!aliveRef.current || !settingsRef.current.enabled) return;
     const now = Date.now();
     const sinceLast = now - lastTickAtRef.current;
     if (sinceLast < 1200) {
@@ -91,22 +109,28 @@ export function usePolling(
     } finally {
       inFlightRef.current = false;
 
-      if (!enabled) return;
-
-      if (rerunRequestedRef.current) {
+      if (aliveRef.current && settingsRef.current.enabled) {
+        if (rerunRequestedRef.current) {
+          rerunRequestedRef.current = false;
+          schedule(150);
+        } else {
+          schedule(getNextDelay());
+        }
+      } else {
         rerunRequestedRef.current = false;
-        schedule(150);
-        return;
       }
-
-      schedule(getNextDelay());
     }
-  }, [enabled, getNextDelay, schedule]);
+  }, [getNextDelay, schedule]);
+
+  useEffect(() => {
+    tickRef.current = tick;
+  }, [tick]);
 
   useEffect(() => {
     if (!enabled) return;
 
-    setIsRunning(true);
+    aliveRef.current = true;
+    tickRef.current = tick;
 
     if (immediate) void tick();
     else schedule(activeMs);
@@ -123,14 +147,13 @@ export function usePolling(
     window.addEventListener("online", onOnline);
 
     return () => {
-      setIsRunning(false);
+      aliveRef.current = false;
       clear();
       document.removeEventListener("visibilitychange", onVis);
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("online", onOnline);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabled, activeMs, idleMs, immediate, tick, clear]);
+  }, [enabled, activeMs, idleMs, immediate, tick, schedule, clear]);
 
-  return { tick, isRunning, stop: clear };
+  return { tick, isRunning: enabled, stop: clear };
 }

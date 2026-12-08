@@ -3,8 +3,9 @@
 import { useEffect, useRef, useState } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { api } from "@/lib/api";
+import { guestErrorText } from "@/lib/guestErrors";
 import { consumeAnonBypassAuthOnce } from "@/lib/guestFlow";
-import { refreshVenueCatalog, resolveVenueSlug, setVenueSlug } from "@/lib/venue";
+import { resolveVenueSlug, setVenueSlug } from "@/lib/venue";
 import { useSession } from "@/providers/session";
 import { useI18n } from "@/providers/i18n";
 import type { AuthMeResponse } from "@/types";
@@ -23,7 +24,8 @@ export default function BranchTableEntryPage() {
   const searchParams = useSearchParams();
   const { setTableCode, restoreSession } = useSession();
   const { isCz } = useI18n();
-  const [err, setErr] = useState<string | null>(null);
+  // The failure itself: its text is picked in the guest's language at render.
+  const [err, setErr] = useState<{ error: unknown } | null>(null);
   // One table, one start: this effect re-runs on every session-provider render,
   // and two POSTs racing without a cookie opened two sessions on one table.
   const startedFor = useRef<string | null>(null);
@@ -35,8 +37,6 @@ export default function BranchTableEntryPage() {
 
     const run = async () => {
       try {
-        await refreshVenueCatalog();
-
         const venueSlug = resolveVenueSlug(params.branchSlug);
         if (!venueSlug) {
           router.replace("/");
@@ -79,7 +79,7 @@ export default function BranchTableEntryPage() {
         router.replace("/auth");
       } catch (e: unknown) {
         startedFor.current = null;
-        setErr(e instanceof Error && e.message ? e.message : isCz ? "Nepodařilo se otevřít stůl" : "Failed to create session");
+        setErr({ error: e });
       }
     };
 
@@ -97,7 +97,7 @@ export default function BranchTableEntryPage() {
           </div>
           {err ? (
             <div className="mt-4 rounded-2xl border border-red-400/25 bg-red-500/10 p-3 text-sm text-red-200">
-              {err}
+              {guestErrorText(err.error, isCz)}
             </div>
           ) : null}
         </div>

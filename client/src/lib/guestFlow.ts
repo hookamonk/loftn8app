@@ -2,8 +2,10 @@
 
 const ANON_BYPASS_AUTH_ONCE_KEY = "loftn8AnonBypassAuthOnce";
 
+// Reading window.sessionStorage itself throws when storage is blocked (Safari
+// with cookies off, some in-app browsers) — every access stays inside a try.
 function canUseSessionStorage() {
-  return typeof window !== "undefined" && typeof window.sessionStorage !== "undefined";
+  return typeof window !== "undefined";
 }
 
 export function markAnonBypassAuthOnce() {

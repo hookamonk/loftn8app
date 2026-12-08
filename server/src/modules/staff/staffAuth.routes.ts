@@ -1,14 +1,12 @@
 import { Router } from "express";
 import { z } from "zod";
 import bcrypt from "bcryptjs";
-import jwt from "jsonwebtoken";
 import { prisma } from "../../db/prisma";
 import { validate } from "../../middleware/validate";
 import { asyncHandler } from "../../utils/asyncHandler";
 import { HttpError } from "../../utils/httpError";
-import { clearStaffCookie, requireStaffAuth, setStaffCookie } from "./staff.middleware";
+import { clearStaffCookie, issueStaffSession, requireStaffAuth } from "./staff.middleware";
 import { publicVenueSlug, venueNameBySlug } from "../../config/venues";
-import { env } from "../../config/env";
 import { rateLimit } from "../../middleware/rateLimit";
 
 export const staffAuthRouter = Router();
@@ -57,19 +55,18 @@ function noteFailure(key: string) {
 }
 
 const LoginSchema = z.object({
-  username: z.string().min(3),
-  password: z.string().min(4),
+  username: z.string().min(3).max(64),
+  password: z.string().min(4).max(200),
 });
-
-const JWT_STAFF_SECRET = env.JWT_STAFF_SECRET;
 
 staffAuthRouter.post(
   "/login",
   staffLoginLimiter,
   validate(LoginSchema),
   asyncHandler(async (req, res) => {
-    const username = String((req.body as any).username ?? "").trim();
-    const password = String((req.body as any).password ?? "");
+    const body = req.body as z.infer<typeof LoginSchema>;
+    const username = body.username.trim();
+    const password = body.password;
 
     const attemptKey = failedKey(req.ip, username);
     if (tooManyFailures(attemptKey)) {
@@ -97,8 +94,7 @@ staffAuthRouter.post(
     });
     if (!staffVenue) throw new HttpError(401, "STAFF_LOGIN_FAILED", "Invalid credentials");
 
-    const token = jwt.sign({ staffId: staff.id, venueId: staff.venueId, role: staff.role }, JWT_STAFF_SECRET, { expiresIn: "7d" });
-    setStaffCookie(res, token, 60 * 60 * 24 * 7);
+    issueStaffSession(res, staff);
 
     res.json({
       ok: true,

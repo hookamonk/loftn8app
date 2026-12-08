@@ -132,12 +132,3 @@ export function emitStaffEvent(
     }
   }
 }
-
-export function staffEventClientCount(venueId?: number) {
-  if (typeof venueId === "number") {
-    return clientsByVenue.get(venueId)?.size ?? 0;
-  }
-  let total = 0;
-  for (const set of clientsByVenue.values()) total += set.size;
-  return total;
-}

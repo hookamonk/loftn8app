@@ -12,6 +12,7 @@ import {
   cancelPayment,
   confirmPayment,
   getActiveTableDetails,
+  isNoShift,
   type StaffActiveTableDetails,
 } from "@/lib/staffApi";
 import { usePolling } from "@/lib/usePolling";
@@ -63,6 +64,10 @@ export default function StaffTableDetailsPage() {
   // A slower, older answer never overwrites a newer one.
   const loadSeqRef = useRef(0);
   const appliedSeqRef = useRef(0);
+  // The table's code for «Стол N закрыт», and whether this screen is already
+  // on its way back to the tables (one notice, never two).
+  const tableCodeRef = useRef<string | null>(null);
+  const leavingRef = useRef(false);
 
   const load = useCallback(
     async (opts?: { silent?: boolean; fresh?: boolean }) => {
@@ -77,14 +82,34 @@ export default function StaffTableDetailsPage() {
       appliedSeqRef.current = seq;
 
       if (!result.ok) {
+        // Closed from another phone (or paid and closed): back to the tables.
+        if (result.status === 404) {
+          if (leavingRef.current) return;
+          leavingRef.current = true;
+          const code = tableCodeRef.current;
+          push({ kind: "info", title: code ? `Стол ${code} закрыт` : "Стол закрыт" });
+          router.replace("/staff/tables");
+          return;
+        }
+        // No open shift: nothing at this table — no error (the shell says why).
+        if (isNoShift(result)) {
+          setErr(null);
+          setData(null);
+          setPayOpen(false);
+          return;
+        }
         setErr(result.error);
         return;
       }
 
       setErr(null);
+      tableCodeRef.current = result.data.table.table.code;
       setData(result.data.table);
+      // A bill is waiting now (the guest or another phone started it): the
+      // «Рассчитать» sheet is closed, and stays closed once that bill is gone.
+      if (result.data.table.pendingPayment) setPayOpen(false);
     },
-    [tableId]
+    [tableId, push, router]
   );
 
   const { tick } = usePolling(() => load({ silent: true }), {
@@ -107,10 +132,17 @@ export default function StaffTableDetailsPage() {
     if (!data?.pendingPayment || busy) return;
 
     setBusy(true);
-    const result = await confirmPayment(data.pendingPayment.id);
+    // The amount on screen goes along: a bill changed since (re-issued, new
+    // lines) is refused, never confirmed for a sum nobody saw.
+    const result = await confirmPayment(data.pendingPayment.id, data.pendingPayment.dueCzk);
     setBusy(false);
 
     if (!result.ok) {
+      if (result.status === 409 && result.code === "BILL_CHANGED") {
+        push({ kind: "error", title: "Счёт изменился — проверьте сумму" });
+        await load({ silent: true, fresh: true });
+        return;
+      }
       push({ kind: "error", title: "Ошибка", message: result.error });
       return;
     }
@@ -119,13 +151,14 @@ export default function StaffTableDetailsPage() {
 
     // The whole table is paid: it is closed — back to the tables.
     if (result.data?.tableClosed) {
+      leavingRef.current = true;
       push({ kind: "success", title: `Стол ${data.table.code} оплачен и закрыт` });
       router.replace("/staff/tables");
       return;
     }
 
     push({ kind: "success", title: "Оплата принята", message: "Счёт закрыт." });
-    await load({ silent: true });
+    await load({ silent: true, fresh: true });
   };
 
   const cancel = async () => {
@@ -142,7 +175,7 @@ export default function StaffTableDetailsPage() {
 
     push({ kind: "info", title: "Счёт отменён" });
     emitStaffLiveSync("payment-cancelled");
-    await load({ silent: true });
+    await load({ silent: true, fresh: true });
   };
 
   const pending = data?.pendingPayment ?? null;
@@ -503,6 +536,7 @@ export default function StaffTableDetailsPage() {
         onClose={() => setCloseTarget(null)}
         onDone={() => {
           setCloseTarget(null);
+          leavingRef.current = true;
           emitStaffLiveSync("table-closed");
           router.replace("/staff/tables");
         }}
@@ -514,7 +548,7 @@ export default function StaffTableDetailsPage() {
         onDone={async () => {
           setCancelTarget(null);
           emitStaffLiveSync("order-item-cancelled");
-          await load({ silent: true });
+          await load({ silent: true, fresh: true });
         }}
       />
 
@@ -528,7 +562,7 @@ export default function StaffTableDetailsPage() {
           onSaved={async () => {
             setComposerOpen(false);
             emitStaffLiveSync("order-created");
-            await load({ silent: true });
+            await load({ silent: true, fresh: true });
           }}
         />
       ) : null}

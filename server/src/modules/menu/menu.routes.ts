@@ -1,9 +1,9 @@
 import { Router } from "express";
 import { prisma } from "../../db/prisma";
 import { asyncHandler } from "../../utils/asyncHandler";
-import { normalizeVenueSlug, publicVenueSlug, resolveVenueSlug, venueCandidateSlugs, venueNameBySlug } from "../../config/venues";
+import { publicVenueSlug, resolveVenueSlug, venueNameBySlug } from "../../config/venues";
+import { findActiveVenue } from "../../utils/venue";
 import { HttpError } from "../../utils/httpError";
-import { defaultMenuCategoryDefinitions } from "../../config/menuStructure";
 
 export const menuRouter = Router();
 
@@ -54,12 +54,17 @@ const menuCache = new Map<
 
 const cacheKey = (venueId: number, audience: MenuAudience) => `${venueId}:${audience}`;
 
+// Bumped by every invalidation: a rebuild that started before an edit was
+// saved must not put its (stale) result into the cache.
+const menuGeneration = new Map<number, number>();
+
 /**
  * Drop the cached menus of a venue so the next request rebuilds them.
  * Called by the admin menu editor after every write, so edits show up in the
  * guest and staff apps immediately instead of after the 30s TTL.
  */
 export function invalidateMenuCache(venueId: number) {
+  menuGeneration.set(venueId, (menuGeneration.get(venueId) ?? 0) + 1);
   menuCache.delete(cacheKey(venueId, "guest"));
   menuCache.delete(cacheKey(venueId, "staff"));
 }
@@ -70,44 +75,10 @@ async function resolveVenue(rawVenueSlug?: string | null) {
     throw new HttpError(404, "VENUE_NOT_FOUND", "Venue not found");
   }
 
-  const candidates = venueCandidateSlugs(rawVenueSlug);
-  const existing = await prisma.venue.findFirst({
-    where: {
-      slug: { in: candidates },
-      isActive: true,
-    },
-    orderBy: { id: "asc" },
-  });
-
+  const existing = await findActiveVenue(rawVenueSlug);
   if (existing) return existing;
 
   throw new HttpError(404, "VENUE_NOT_FOUND", "Venue not found");
-}
-
-async function ensureVenueMenuStructure(venueId: number) {
-  for (const category of defaultMenuCategoryDefinitions()) {
-    const existing = await prisma.menuCategory.findFirst({
-      where: { venueId, name: category.name },
-      select: { id: true },
-    });
-
-    if (existing) {
-      await prisma.menuCategory.update({
-        where: { id: existing.id },
-        data: { sort: category.sort, section: category.section },
-      });
-      continue;
-    }
-
-    await prisma.menuCategory.create({
-      data: {
-        venueId,
-        name: category.name,
-        sort: category.sort,
-        section: category.section,
-      },
-    });
-  }
 }
 
 async function menuFor(venue: { id: number; slug: string }, audience: MenuAudience): Promise<MenuPayload> {
@@ -116,7 +87,9 @@ async function menuFor(venue: { id: number; slug: string }, audience: MenuAudien
   const cached = menuCache.get(key);
   if (cached && cached.expiresAt > now) return cached.payload;
 
-  await ensureVenueMenuStructure(venue.id);
+  // The menu is read as the admin editor left it — categories are never
+  // re-created or re-sorted here (the seed sets up the default structure).
+  const generation = menuGeneration.get(venue.id) ?? 0;
 
   const categories = await prisma.menuCategory.findMany({
     where: { venueId: venue.id },
@@ -134,23 +107,25 @@ async function menuFor(venue: { id: number; slug: string }, audience: MenuAudien
     categories: categories.map((c) => ({
       id: c.id,
       name: c.name,
-      nameCs: (c as any).nameCs ?? null,
+      nameCs: c.nameCs ?? null,
       sort: c.sort,
       section: c.section,
       items: c.items.map((i) => ({
         id: i.id,
         name: i.name,
-        nameCs: (i as any).nameCs ?? null,
+        nameCs: i.nameCs ?? null,
         description: i.description,
-        descriptionCs: (i as any).descriptionCs ?? null,
+        descriptionCs: i.descriptionCs ?? null,
         priceCzk: i.priceCzk,
-        imageUrl: sanitizeImageUrl((i as any).imageUrl),
+        imageUrl: sanitizeImageUrl(i.imageUrl),
         ...(audience === "staff" ? { station: i.station ?? null } : {}),
       })),
     })),
   };
 
-  menuCache.set(key, { expiresAt: now + MENU_CACHE_TTL_MS, payload });
+  if ((menuGeneration.get(venue.id) ?? 0) === generation) {
+    menuCache.set(key, { expiresAt: now + MENU_CACHE_TTL_MS, payload });
+  }
   return payload;
 }
 

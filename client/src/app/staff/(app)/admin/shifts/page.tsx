@@ -1,34 +1,29 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { listShiftReports, type AdminVenueScope, type ShiftSummaryRow } from "@/lib/staffApi";
+import { ADMIN_VENUES_WITH_ALL, listShiftReports, type AdminVenueScope, type ShiftSummaryRow } from "@/lib/staffApi";
 import { useStaffSession } from "@/providers/staffSession";
 import { ShiftReportList } from "@/components/staff/ShiftReportList";
 import { money } from "@/lib/shiftReportFormat";
 
 /** Admin: every venue's shifts with card / cash totals; tap a shift for its full report. */
 
-const VENUES: Array<{ key: AdminVenueScope; label: string }> = [
-  { key: "all", label: "Все точки" },
-  { key: "zizkov", label: "Žižkov" },
-  { key: "garden", label: "Garden" },
-  { key: "nekazanka", label: "Nekázanka" },
-];
+const VENUES = ADMIN_VENUES_WITH_ALL;
 
 export default function AdminShiftsPage() {
   const { staff } = useStaffSession();
   const [venue, setVenue] = useState<AdminVenueScope>("all");
   const [shifts, setShifts] = useState<ShiftSummaryRow[] | null>(null);
-  const [err, setErr] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
 
   const load = useCallback(async () => {
     setShifts(null);
+    setFailed(false);
     const r = await listShiftReports(venue);
     if (!r.ok) {
-      setErr(r.error);
+      setFailed(true);
       return;
     }
-    setErr(null);
     setShifts(r.data.shifts);
   }, [venue]);
 
@@ -60,8 +55,6 @@ export default function AdminShiftsPage() {
         ))}
       </div>
 
-      {err ? <div className="rounded-2xl border border-red-500/20 bg-red-500/10 p-3 text-sm text-red-200">{err}</div> : null}
-
       {shifts && closed.length ? (
         <div className="grid grid-cols-3 gap-2">
           {[
@@ -82,7 +75,15 @@ export default function AdminShiftsPage() {
           Смены{shifts ? ` · ${shifts.length}` : ""}
         </div>
         <div className="mt-1">
-          {shifts ? <ShiftReportList shifts={shifts} showVenue={venue === "all"} /> : <div className="text-sm text-white/50">Загрузка…</div>}
+          {shifts ? (
+            <ShiftReportList shifts={shifts} showVenue={venue === "all"} />
+          ) : failed ? (
+            <button type="button" onClick={() => void load()} className="text-left text-sm text-red-200/80">
+              Не удалось загрузить. Повторить
+            </button>
+          ) : (
+            <div className="text-sm text-white/50">Загрузка…</div>
+          )}
         </div>
       </div>
     </div>

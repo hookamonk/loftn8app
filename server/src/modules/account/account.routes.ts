@@ -8,7 +8,7 @@ import { validate } from "../../middleware/validate";
 import { parsePaymentItemsJson } from "../payments/paymentAllocation";
 import { asyncHandler } from "../../utils/asyncHandler";
 import { HttpError } from "../../utils/httpError";
-import { effectiveAvailableAt, summarizeLoyalty } from "../../utils/loyalty";
+import { CASHBACK_PERCENT, effectiveAvailableAt, summarizeLoyalty } from "../../utils/loyalty";
 
 export const accountRouter = Router();
 
@@ -16,7 +16,10 @@ const UpdateProfileSchema = z.object({
   name: z.string().trim().min(1).max(120),
   // Optional: registration never asks for it, the guest may add it later.
   phone: z.string().trim().max(40).optional(),
-  email: z.string().trim().min(3).max(200),
+  // Read-only: the address is the login (and what Google / Apple link by), so
+  // it can't be changed here. Sent back unchanged it is accepted.
+  // ("" = none, for an account without an address.)
+  email: z.string().trim().max(200).optional(),
 });
 
 const ChangePasswordSchema = z.object({
@@ -39,19 +42,6 @@ function normalizePhone(phone: string) {
 function normalizeEmail(raw?: string | null) {
   const value = String(raw ?? "").trim().toLowerCase();
   return value.length ? value : null;
-}
-
-function assertEmail(email: string | null) {
-  if (!email) {
-    throw new HttpError(400, "EMAIL_REQUIRED", "Email is required");
-  }
-
-  const ok = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-  if (!ok) {
-    throw new HttpError(400, "EMAIL_INVALID", "Email is invalid");
-  }
-
-  return email;
 }
 
 function paymentMethodLabel(method: PaymentMethod) {
@@ -215,7 +205,7 @@ accountRouter.get(
         availableCzk: loyaltySummary.availableCzk,
         pendingCzk: loyaltySummary.pendingCzk,
         nextAvailableAt: loyaltySummary.nextAvailableAt,
-        cashbackPercent: 10,
+        cashbackPercent: CASHBACK_PERCENT,
         history: loyaltyHistory,
       },
       receipts,
@@ -229,26 +219,22 @@ accountRouter.patch(
   validate(UpdateProfileSchema),
   asyncHandler(async (req, res) => {
     const authUser = req.user!;
-    const name = String((req.body as any).name ?? "").trim();
-    const phone = normalizePhone(String((req.body as any).phone ?? "")) || null;
-    const email = assertEmail(normalizeEmail((req.body as any).email));
+    const body = req.body as z.infer<typeof UpdateProfileSchema>;
+    const name = body.name.trim();
+    const phone = normalizePhone(body.phone ?? "") || null;
 
     if (!name) {
       throw new HttpError(400, "NAME_REQUIRED", "Name is required");
     }
 
-    const [phoneOwner, emailOwner] = await Promise.all([
-      // Only a real number can clash — many guests legitimately have none.
-      phone ? prisma.user.findUnique({ where: { phone } }) : Promise.resolve(null),
-      prisma.user.findUnique({ where: { email } }).catch(() => null),
-    ]);
-
-    if (phoneOwner && phoneOwner.id !== authUser.id) {
-      throw new HttpError(409, "PHONE_IN_USE", "Phone is already used by another account");
+    if (body.email !== undefined && normalizeEmail(body.email) !== normalizeEmail(authUser.email)) {
+      throw new HttpError(400, "EMAIL_CHANGE_NOT_ALLOWED", "Email cannot be changed");
     }
 
-    if (emailOwner && emailOwner.id !== authUser.id) {
-      throw new HttpError(409, "EMAIL_IN_USE", "Email is already used by another account");
+    // Only a real number can clash — many guests legitimately have none.
+    const phoneOwner = phone ? await prisma.user.findUnique({ where: { phone } }) : null;
+    if (phoneOwner && phoneOwner.id !== authUser.id) {
+      throw new HttpError(409, "PHONE_IN_USE", "Phone is already used by another account");
     }
 
     const updatedUser = await prisma.user.update({
@@ -256,7 +242,6 @@ accountRouter.patch(
       data: {
         name,
         phone,
-        email,
       },
       select: {
         id: true,
@@ -283,8 +268,9 @@ accountRouter.post(
   validate(ChangePasswordSchema),
   asyncHandler(async (req, res) => {
     const authUser = req.user!;
-    const currentPassword = String((req.body as any).currentPassword ?? "");
-    const newPassword = String((req.body as any).newPassword ?? "");
+    const input = req.body as z.infer<typeof ChangePasswordSchema>;
+    const currentPassword = input.currentPassword ?? "";
+    const newPassword = input.newPassword;
 
     if (authUser.passwordHash) {
       if (!currentPassword) {

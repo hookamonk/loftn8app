@@ -27,7 +27,7 @@ async function main() {
   }
 
   console.log(`→ sending a test code to ${to}…`);
-  await sendGuestOtpEmail({ to, guestName: "Test", code: "123456", purpose: "verification" });
+  await sendGuestOtpEmail({ to, guestName: "Test", code: "123456", purpose: "verification", ttlMinutes: 10 });
   console.log("✅ sent — check the inbox (and the spam folder)");
 }
 

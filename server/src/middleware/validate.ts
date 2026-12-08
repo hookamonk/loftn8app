@@ -1,19 +1,18 @@
 import type { NextFunction, Request, Response } from "express";
-import type { ZodSchema } from "zod";
+import type { ZodType } from "zod";
 
-type Where = "body" | "query" | "params";
-
-export function validate(schema: ZodSchema, where: Where = "body") {
+/** Validate (and replace) the JSON body. Query / params are parsed in the handlers. */
+export function validate(schema: ZodType) {
 	return (req: Request, res: Response, next: NextFunction) => {
-		const data = (req as any)[where];
-		const parsed = schema.safeParse(data);
+		const parsed = schema.safeParse(req.body);
 		if (!parsed.success) {
 			return res.status(400).json({
 				error: "VALIDATION_ERROR",
+				message: "Invalid request",
 				issues: parsed.error.issues,
 			});
 		}
-		(req as any)[where] = parsed.data;
+		req.body = parsed.data;
 		next();
 	};
 }

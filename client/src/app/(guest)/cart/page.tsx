@@ -11,7 +11,9 @@ import { useAuth } from "@/providers/auth";
 import { PaymentSheet } from "@/components/PaymentSheet";
 import { NO_TIP, TipPicker, choiceFromTip, tipCzkFromChoice, type TipChoice } from "@/components/TipPicker";
 import { noteOwnPaymentRequest } from "@/lib/guestNotifications";
+import { guestErrorText } from "@/lib/guestErrors";
 import { useI18n } from "@/providers/i18n";
+import { CASHBACK_PERCENT } from "@/lib/cashback";
 
 /**
  * The guest never builds an order here — a waiter punches it in at the table.
@@ -118,6 +120,21 @@ function buildOpenTab(orders: NonNullable<ReturnType<typeof useGuestFeed>["feed"
 const card =
   "rounded-3xl border border-white/10 bg-white/6 p-3.5 backdrop-blur-xl shadow-[0_8px_28px_rgba(0,0,0,0.3)]";
 
+/** The «waiter, please» request in the guest's language (the server's text is English). */
+function requestText(status: "NEW" | "ACKED" | "DONE", isCz: boolean) {
+  if (status === "ACKED")
+    return isCz
+      ? { title: "Číšník je na cestě", description: "Číšník jde k vašemu stolu pro objednávku." }
+      : { title: "Waiter is on the way", description: "A staff member is heading to your table to take the order." };
+  if (status === "DONE")
+    return isCz
+      ? { title: "Objednávka se zadává", description: "Obsluha právě zadává vaši objednávku." }
+      : { title: "Taken by staff", description: "The order is being entered by the staff." };
+  return isCz
+    ? { title: "Obsluha přivolána", description: "Obsluha vidí váš stůl a přijde přijmout objednávku." }
+    : { title: "Waiter called", description: "The staff can see your table and will come to take the order." };
+}
+
 export default function CartPage() {
   const { isCz, ready } = useI18n();
   const venueName = ready ? getVenueName() : "LOFT№8";
@@ -136,6 +153,12 @@ export default function CartPage() {
   const [pendingTip, setPendingTip] = useState<TipChoice | null>(null);
   const [changingTip, setChangingTip] = useState(false);
   const tipTimerRef = useRef<number | null>(null);
+  // Tip saves go strictly one at a time and the guest's last choice wins:
+  // every choice gets a number, only the newest one's answer counts, and a
+  // choice made while a save runs is sent right after it.
+  const tipSeqRef = useRef(0);
+  const tipBusyRef = useRef(false);
+  const tipNextRef = useRef<{ czk: number; seq: number } | null>(null);
 
   const openTab = useMemo(() => buildOpenTab(feed?.orders ?? [], isCz), [feed, isCz]);
 
@@ -150,7 +173,9 @@ export default function CartPage() {
     [payments]
   );
   const availablePointsCzk = feed?.loyalty?.availableCzk ?? 0;
-  const cashbackPercent = feed?.loyalty?.cashbackPercent ?? 10;
+  const pendingPointsCzk = feed?.loyalty?.pendingCzk ?? 0;
+  const cashbackPercent = feed?.loyalty?.cashbackPercent ?? CASHBACK_PERCENT;
+  const isSignedIn = Boolean(me?.authenticated);
 
   // Confirmation / cancellation notices come from the shared guest
   // notifications hook (GuestFeedProvider); here only the local state resets.
@@ -158,13 +183,18 @@ export default function CartPage() {
     if (!availablePointsCzk && useLoyalty) setUseLoyalty(false);
   }, [availablePointsCzk, useLoyalty]);
 
-  // A different (or no) pending payment → forget the local tip choice.
+  // A different (or no) pending payment → forget the local tip choice. Saves
+  // still running or waiting were for the old one: their answers no longer
+  // count and nothing more is sent for it.
   useEffect(() => {
     setPendingTip(null);
+    tipSeqRef.current += 1;
+    tipNextRef.current = null;
     if (tipTimerRef.current !== null) {
       window.clearTimeout(tipTimerRef.current);
       tipTimerRef.current = null;
     }
+    if (!tipBusyRef.current) setChangingTip(false);
   }, [myPendingPayment?.id]);
 
   const selectedTotalCzk = useMemo(() => {
@@ -183,6 +213,18 @@ export default function CartPage() {
   const pendingCashbackCzk = myPendingPayment?.useLoyalty
     ? Math.min(availablePointsCzk, pendingBillCzk)
     : (myPendingPayment?.loyaltyAppliedCzk ?? 0);
+  // The feed shows the saved tip: it is the truth again (the local choice goes).
+  // Only when it reads exactly like the local choice — «Jiná» with an amount
+  // that happens to be 5 % stays «Jiná», its field (and keyboard) stays open.
+  if (pendingTip && !changingTip && myPendingPayment) {
+    const saved = choiceFromTip(myPendingPayment.tipCzk, pendingBillCzk);
+    if (
+      saved.mode === pendingTip.mode &&
+      tipCzkFromChoice(saved, pendingBillCzk) === tipCzkFromChoice(pendingTip, pendingBillCzk)
+    ) {
+      setPendingTip(null);
+    }
+  }
   const pendingTipChoice = pendingTip ?? choiceFromTip(myPendingPayment?.tipCzk ?? 0, pendingBillCzk);
   const pendingTipCzk = pendingTip
     ? tipCzkFromChoice(pendingTip, pendingBillCzk)
@@ -191,7 +233,36 @@ export default function CartPage() {
 
   const isReady = openTab?.stage.phase === "ready";
   const dueCzk = feed?.totals.dueCzk ?? openTab?.totalCzk ?? 0;
-  const earnCzk = Math.floor((dueCzk * cashbackPercent) / 100);
+  // Cashback is earned on what the guest really pays (bill − cashback used,
+  // never the tip) — and only on an account.
+  const earnBaseCzk = myPendingPayment ? Math.max(pendingBillCzk - pendingCashbackCzk, 0) : dueCzk;
+  const earnCzk = isSignedIn ? Math.floor((earnBaseCzk * cashbackPercent) / 100) : 0;
+
+  // The payment sheet is shown only while paying is possible. Another guest
+  // started paying, or a new order came in: it closes, and says why.
+  const payBlocked = Boolean(tablePendingPayment) || !isReady;
+  const sheetOpen = payOpen && !tablePendingPayment && isReady;
+  const [sheetClosed, setSheetClosed] = useState<{ reason: "paying" | "changed"; n: number } | null>(null);
+  if (payOpen && payBlocked && !submitting) {
+    setPayOpen(false);
+    setSheetClosed((prev) => ({ reason: tablePendingPayment ? "paying" : "changed", n: (prev?.n ?? 0) + 1 }));
+  }
+  useEffect(() => {
+    if (!sheetClosed) return;
+    push({
+      kind: "info",
+      title:
+        sheetClosed.reason === "paying"
+          ? isCz
+            ? "Jiný host u stolu právě platí"
+            : "Another guest at the table is paying"
+          : isCz
+            ? "Účet se změnil"
+            : "The bill has changed",
+    });
+    // Only a new closing shows a notice, not a language switch.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sheetClosed]);
 
   const openPaymentSheet = () => {
     if (!openTab || tablePendingPayment || !isReady) return;
@@ -276,7 +347,7 @@ export default function CartPage() {
       push({
         kind: "error",
         title: isCz ? "Chyba platby" : "Payment error",
-        message: e instanceof Error ? e.message : isCz ? "Nepodařilo se odeslat" : "Failed",
+        message: guestErrorText(e, isCz),
       });
     } finally {
       setSubmitting(false);
@@ -293,39 +364,64 @@ export default function CartPage() {
       push({
         kind: "error",
         title: isCz ? "Chyba" : "Error",
-        message: e instanceof Error ? e.message : "Failed",
+        message: guestErrorText(e, isCz),
       });
     } finally {
       setChangingMethod(false);
     }
   };
 
-  const sendTip = async (czk: number) => {
+  const sendTip = async (czk: number, seq: number) => {
+    tipBusyRef.current = true;
     setChangingTip(true);
     try {
       await api("/payments/tip", { method: "POST", body: JSON.stringify({ tipCzk: czk }) });
-      await refresh();
+      // An older choice: the newest one's save brings the feed up to date.
+      if (seq === tipSeqRef.current) await refresh();
     } catch (e: unknown) {
-      setPendingTip(null);
-      push({
-        kind: "error",
-        title: isCz ? "Chyba" : "Error",
-        message: e instanceof Error ? e.message : "Failed",
-      });
+      if (seq === tipSeqRef.current) {
+        setPendingTip(null);
+        push({
+          kind: "error",
+          title: isCz ? "Chyba" : "Error",
+          message: guestErrorText(e, isCz),
+        });
+      }
     } finally {
-      setChangingTip(false);
+      tipBusyRef.current = false;
+      const next = tipNextRef.current;
+      tipNextRef.current = null;
+      if (next && next.seq === tipSeqRef.current) {
+        void sendTip(next.czk, next.seq);
+      } else if (seq === tipSeqRef.current || tipTimerRef.current === null) {
+        // Only the newest choice's save ends «saving» — unless the newest is
+        // still waiting for the guest to stop typing (its own save ends it),
+        // or it was dropped with its payment.
+        setChangingTip(false);
+      }
     }
+  };
+
+  // Never two saves at once: a choice made while one runs waits for it (only
+  // the newest waiting one is kept).
+  const saveTip = (czk: number, seq: number) => {
+    if (tipBusyRef.current) {
+      tipNextRef.current = { czk, seq };
+      return;
+    }
+    void sendTip(czk, seq);
   };
 
   // Segments save at once; a custom amount waits until the guest stops typing.
   const changePendingTip = (choice: TipChoice) => {
     setPendingTip(choice);
     const czk = tipCzkFromChoice(choice, pendingBillCzk);
+    const seq = ++tipSeqRef.current;
     if (tipTimerRef.current !== null) window.clearTimeout(tipTimerRef.current);
     tipTimerRef.current = window.setTimeout(
       () => {
         tipTimerRef.current = null;
-        void sendTip(czk);
+        saveTip(czk, seq);
       },
       choice.mode === "custom" ? 700 : 0
     );
@@ -348,9 +444,9 @@ export default function CartPage() {
                   <span
                     className={`h-2 w-2 rounded-full ${request.status === "ACKED" ? "animate-pulse bg-emerald-400" : "bg-gold"}`}
                   />
-                  <div className="text-sm font-semibold text-white">{request.statusTitle}</div>
+                  <div className="text-sm font-semibold text-white">{requestText(request.status, isCz).title}</div>
                 </div>
-                <div className="mt-2 text-sm leading-6 text-white/65">{request.statusDescription}</div>
+                <div className="mt-2 text-sm leading-6 text-white/65">{requestText(request.status, isCz).description}</div>
               </>
             ) : (
               <div className="flex flex-col items-center gap-4 py-3 text-center">
@@ -499,7 +595,7 @@ export default function CartPage() {
                         className="flex justify-between gap-3 text-sm text-sky-50/90"
                       >
                         <span className="min-w-0 truncate">
-                          {item.name} × {item.qty}
+                          {(isCz && item.nameCs) || item.name} × {item.qty}
                         </span>
                         <span className="shrink-0 text-sky-100/70">{item.totalCzk} Kč</span>
                       </div>
@@ -516,6 +612,7 @@ export default function CartPage() {
 
                 <div className="mt-3 border-t border-sky-400/15 pt-3">
                   <TipPicker
+                    key={myPendingPayment.id}
                     billCzk={pendingBillCzk}
                     value={pendingTipChoice}
                     onChange={changePendingTip}
@@ -566,7 +663,7 @@ export default function CartPage() {
         ) : null}
 
         <PaymentSheet
-          open={payOpen}
+          open={sheetOpen}
           onClose={() => setPayOpen(false)}
           onPick={requestPayment}
           onSelectAll={() =>
@@ -575,6 +672,7 @@ export default function CartPage() {
             )
           }
           availablePointsCzk={availablePointsCzk}
+          pendingPointsCzk={pendingPointsCzk}
           useLoyalty={useLoyalty}
           onToggleLoyalty={setUseLoyalty}
           items={openTab?.payableItems ?? []}

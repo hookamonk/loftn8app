@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   connectOrderRequest,
   dismissOrderRequest,
+  isNoShift,
   listOrderRequests,
   listTickets,
   markTicketItemReady,
@@ -154,8 +155,9 @@ export default function StaffOrdersPage() {
     setLoaded(true);
 
     if (!ticketsResult.ok) {
-      setErr(ticketsResult.status === 409 ? null : ticketsResult.error);
-      if (ticketsResult.status === 409) {
+      const noShift = isNoShift(ticketsResult);
+      setErr(noShift ? null : ticketsResult.error);
+      if (noShift) {
         setTickets([]);
         setRequests([]);
       }
@@ -193,7 +195,7 @@ export default function StaffOrdersPage() {
     } else {
       emitStaffLiveSync(`ticket-${action}`);
     }
-    await load();
+    await load({ fresh: true });
   };
 
   // Manager, «по готовности»: one dish is ready.
@@ -203,7 +205,7 @@ export default function StaffOrdersPage() {
     setItemBusyId(null);
     if (!result.ok) push({ kind: "error", title: "Ошибка", message: result.error });
     else emitStaffLiveSync("ticket-item-ready");
-    await load();
+    await load({ fresh: true });
   };
 
   const accept = async (request: StaffOrderRequest) => {
@@ -219,7 +221,7 @@ export default function StaffOrdersPage() {
     // The guest instantly sees "waiter is on the way"; the card stays and now
     // offers the next step.
     emitStaffLiveSync("order-request-accepted");
-    await load();
+    await load({ fresh: true });
   };
 
   const dismiss = async (request: StaffOrderRequest) => {
@@ -233,7 +235,7 @@ export default function StaffOrdersPage() {
     }
 
     emitStaffLiveSync("order-request-dismissed");
-    await load();
+    await load({ fresh: true });
   };
 
   const sortedRequests = [...requests].sort(
@@ -335,16 +337,6 @@ export default function StaffOrdersPage() {
                       ) : null}
                     </div>
 
-                    {request.items && request.items.length > 0 ? (
-                      <div className="mt-2 space-y-0.5 text-sm text-white/80">
-                        {request.items.map((item) => (
-                          <div key={item.menuItemId}>
-                            <span className="font-bold tabular-nums">{item.qty} ×</span> {item.name}
-                          </div>
-                        ))}
-                      </div>
-                    ) : null}
-
                     {taken ? (
                       <>
                         <button
@@ -428,7 +420,7 @@ export default function StaffOrdersPage() {
           onSaved={async () => {
             setComposer(null);
             emitStaffLiveSync("order-created");
-            await load();
+            await load({ fresh: true });
           }}
         />
       ) : null}
@@ -448,7 +440,7 @@ export default function StaffOrdersPage() {
         onDone={async () => {
           setCancelTarget(null);
           emitStaffLiveSync("order-item-cancelled");
-          await load();
+          await load({ fresh: true });
         }}
       />
     </div>

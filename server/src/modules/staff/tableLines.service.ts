@@ -1,4 +1,4 @@
-import type { StaffRole } from "@prisma/client";
+import type { Prisma, StaffRole } from "@prisma/client";
 import { prisma } from "../../db/prisma";
 import { HttpError } from "../../utils/httpError";
 import { paidQtyByOrderItemId, parsePaymentItemsJson } from "../payments/paymentAllocation";
@@ -18,6 +18,21 @@ import { toPublicTable } from "./tableView";
 export type TableLine = { orderItemId: string; qty: number };
 
 type Ctx = { venueId: number; shiftId: string; staffId: string; role: StaffRole };
+
+/** What is already paid at the table (this shift), and what is on a bill waiting for payment. */
+async function billedAtTable(db: Prisma.TransactionClient, ctx: Ctx, tableId: number) {
+  const payments = await db.paymentRequest.findMany({
+    where: { tableId, status: { in: ["CONFIRMED", "PENDING"] }, session: { shiftId: ctx.shiftId } },
+    select: { status: true, itemsJson: true, confirmation: { select: { itemsJson: true } } },
+  });
+  const paid = paidQtyByOrderItemId(payments);
+  const onPendingBill = new Set(
+    payments
+      .filter((payment) => payment.status === "PENDING")
+      .flatMap((payment) => parsePaymentItemsJson(payment.itemsJson).map((line) => line.orderItemId))
+  );
+  return { paid, onPendingBill };
+}
 
 async function loadLines(ctx: Ctx, tableId: number, lines: TableLine[], verb: string) {
   if (!canCancelItems(ctx.role)) {
@@ -49,16 +64,7 @@ async function loadLines(ctx: Ctx, tableId: number, lines: TableLine[], verb: st
   });
   const byId = new Map(items.map((item) => [item.id, item]));
 
-  const payments = await prisma.paymentRequest.findMany({
-    where: { tableId, status: { in: ["CONFIRMED", "PENDING"] }, session: { shiftId: ctx.shiftId } },
-    select: { status: true, itemsJson: true, confirmation: { select: { itemsJson: true } } },
-  });
-  const paid = paidQtyByOrderItemId(payments);
-  const onPendingBill = new Set(
-    payments
-      .filter((payment) => payment.status === "PENDING")
-      .flatMap((payment) => parsePaymentItemsJson(payment.itemsJson).map((line) => line.orderItemId))
-  );
+  const { paid, onPendingBill } = await billedAtTable(prisma, ctx, tableId);
 
   return lines.map((line) => {
     const item = byId.get(line.orderItemId);
@@ -124,12 +130,60 @@ export async function moveTableLines(ctx: Ctx, fromTableId: number, toTableId: n
   });
   if (!target) throw new HttpError(404, "TABLE_NOT_FOUND", "Стол не найден");
 
-  const checked = await loadLines(ctx, fromTableId, lines, "Переносить");
-  const touchedTickets = Array.from(new Set(checked.map((line) => line.item.ticketId).filter((id): id is string => !!id)));
+  const loaded = await loadLines(ctx, fromTableId, lines, "Переносить");
 
   const result = await prisma.$transaction(async (tx) => {
-    const sourceOrderIds = Array.from(new Set(checked.map((line) => line.item.orderId)));
+    // Both tables first, always in id order (so A→B and B→A can't deadlock),
+    // with the same lock bills are issued and confirmed under: no bill on
+    // either table is written while the lines move.
+    for (const tableId of [fromTableId, toTableId].sort((a, b) => a - b)) {
+      await tx.$queryRaw`SELECT id FROM "Table" WHERE id = ${tableId} FOR NO KEY UPDATE`;
+    }
+    // The authoritative check (loadLines' one ran before the lock): a line
+    // paid or put on a bill since then stays where it is.
+    const billed = await billedAtTable(tx, ctx, fromTableId);
+    for (const { item } of loaded) {
+      if ((billed.paid.get(item.id) ?? 0) > 0) {
+        throw new HttpError(409, "ITEM_ALREADY_PAID", `Уже оплачено: ${item.menuItem.name}`);
+      }
+      if (billed.onPendingBill.has(item.id)) {
+        throw new HttpError(409, "ITEM_ON_PENDING_BILL", `${item.menuItem.name} — в выставленном счёте. Сначала отмените счёт.`);
+      }
+    }
+
+    // Lock the source orders in one fixed (sorted) order, so two moves that
+    // touch the same orders can't deadlock each other.
+    const sourceOrderIds = Array.from(new Set(loaded.map((line) => line.item.orderId))).sort();
     for (const orderId of sourceOrderIds) await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${orderId} FOR UPDATE`;
+
+    // Re-read under the lock: every line must be exactly as checked (same
+    // order, same quantity) — and from here on the fresh row is what moves.
+    const fresh = new Map(
+      (
+        await tx.orderItem.findMany({
+          where: { id: { in: loaded.map((line) => line.item.id) } },
+          select: {
+            id: true,
+            orderId: true,
+            qty: true,
+            comment: true,
+            priceCzk: true,
+            menuItemId: true,
+            ticketId: true,
+            readyAt: true,
+            servedAt: true,
+          },
+        })
+      ).map((row) => [row.id, row])
+    );
+    const checked = loaded.map(({ item, qty }) => {
+      const row = fresh.get(item.id);
+      if (!row || row.orderId !== item.orderId || row.qty !== item.qty) {
+        throw new HttpError(409, "ITEM_CHANGED", "Позиции только что изменились — обновите стол и повторите");
+      }
+      return { item: { ...row, menuItem: item.menuItem }, qty };
+    });
+    const touchedTickets = Array.from(new Set(checked.map((line) => line.item.ticketId).filter((id): id is string => !!id)));
 
     // Guests already sitting there — or the table is opened for them now.
     const seated = await tx.guestSession.findMany({
@@ -150,22 +204,6 @@ export async function moveTableLines(ctx: Ctx, fromTableId: number, toTableId: n
       userId: session.userId,
       shiftId: ctx.shiftId,
     });
-
-    // Re-read under the lock: nothing changed since the checks.
-    const fresh = new Map(
-      (
-        await tx.orderItem.findMany({
-          where: { id: { in: checked.map((line) => line.item.id) } },
-          select: { id: true, qty: true, orderId: true },
-        })
-      ).map((row) => [row.id, row])
-    );
-    for (const { item, qty } of checked) {
-      const row = fresh.get(item.id);
-      if (!row || row.orderId !== item.orderId || row.qty < qty) {
-        throw new HttpError(409, "ITEM_CHANGED", "Позиции только что изменились — обновите стол и повторите");
-      }
-    }
 
     // A sushi set moves with the sushi picked for it — always whole.
     const picks = await tx.orderItem.findMany({
@@ -255,7 +293,7 @@ export async function moveTableLines(ctx: Ctx, fromTableId: number, toTableId: n
     const changes = [];
     for (const orderId of [...sourceOrderIds, order.id]) changes.push(await refreshOrderStatus(tx, orderId));
     return { changes, targetOrderId: order.id };
-  });
+  }, { timeout: 15000, maxWait: 5000 });
 
   // Both tables' bills changed: guests and staff screens refresh. An order
   // emptied by the move simply disappears — no "cancelled" push to guests.
@@ -265,7 +303,7 @@ export async function moveTableLines(ctx: Ctx, fromTableId: number, toTableId: n
   emitStaffEvent(ctx.venueId, { kind: "DATA_CHANGED" });
 
   return {
-    moved: checked.reduce((sum, line) => sum + line.qty, 0),
+    moved: loaded.reduce((sum, line) => sum + line.qty, 0),
     toTable: toPublicTable(target).code,
   };
 }

@@ -65,15 +65,6 @@ export function publicVenueSlug(raw?: string | null) {
 	);
 }
 
-export function publicVenueCatalog() {
-	return VENUE_DEFS.map((venue) => ({
-		slug: venue.publicSlug,
-		internalSlug: venue.slug,
-		name: venue.name,
-		shortName: venue.shortName,
-	}));
-}
-
 export function venueCandidateSlugs(raw?: string | null) {
 	const normalized = normalizeVenueSlug(raw);
 	const rawValue = String(raw ?? "")

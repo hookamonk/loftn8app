@@ -9,6 +9,7 @@ import { HttpError } from "../../utils/httpError";
 import { pushToStaff } from "./push.service";
 import { env } from "../../config/env";
 import { rateLimit } from "../../middleware/rateLimit";
+import { MAX_PUSH_SUBSCRIPTIONS, isAllowedPushEndpoint } from "../push/webPushSender";
 
 export const staffPushRouter = Router();
 
@@ -42,6 +43,10 @@ staffPushRouter.post(
     // Re-subscribing from the service worker has no device id: keep the one we have.
     const deviceId = staffDeviceOf(req);
 
+    if (!isAllowedPushEndpoint(sub.endpoint)) {
+      throw new HttpError(400, "PUSH_ENDPOINT_INVALID", "Unsupported push endpoint");
+    }
+
     await prisma.staffPushSubscription.upsert({
       where: { endpoint: sub.endpoint },
       update: {
@@ -62,6 +67,17 @@ staffPushRouter.post(
         deviceId,
       },
     });
+
+    // A shared login on many phones: keep its newest subscriptions only.
+    const stale = await prisma.staffPushSubscription.findMany({
+      where: { staffId },
+      orderBy: [{ updatedAt: "desc" }, { createdAt: "desc" }],
+      skip: MAX_PUSH_SUBSCRIPTIONS,
+      select: { id: true },
+    });
+    if (stale.length) {
+      await prisma.staffPushSubscription.deleteMany({ where: { id: { in: stale.map((row) => row.id) } } });
+    }
 
     res.json({ ok: true });
   })
@@ -117,11 +133,16 @@ const testSendLimiter = rateLimit({
 const testSendHandler = asyncHandler(async (req, res) => {
   const staffId = req.staff!.staffId;
 
-  const title = (req.body as any)?.title ?? "LOFT№8 — проверка";
+  const input = req.body as z.infer<typeof TestSendSchema>;
+  const title = input.title ?? "LOFT№8 — проверка";
   const body =
-    (req.body as any)?.body ??
-    `Уведомления работают. ${new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}`;
-  const url = (req.body as any)?.url ?? "/staff/summary";
+    input.body ??
+    `Уведомления работают. ${new Date().toLocaleTimeString("ru-RU", {
+      hour: "2-digit",
+      minute: "2-digit",
+      timeZone: "Europe/Prague",
+    })}`;
+  const url = input.url ?? "/staff/summary";
 
   const { sent, failed, removed } = await pushToStaff(staffId, {
     title,
@@ -137,4 +158,3 @@ const testSendHandler = asyncHandler(async (req, res) => {
 });
 
 staffPushRouter.post("/test-send", requireStaffAuth, testSendLimiter, validate(TestSendSchema), testSendHandler);
-staffPushRouter.post("/dev/send-test", requireStaffAuth, testSendLimiter, validate(TestSendSchema), testSendHandler);

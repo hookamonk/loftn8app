@@ -8,12 +8,12 @@ import {
   getShiftReport,
   listShiftReports,
   openShift,
-  joinShift,
   closeShift,
   type ActiveShift,
   type ShiftSummaryRow,
 } from "@/lib/staffApi";
 import { usePolling } from "@/lib/usePolling";
+import { subscribeStaffLiveSync } from "@/lib/staffLiveSync";
 import { useStaffSession } from "@/providers/staffSession";
 import { useToast } from "@/providers/toast";
 import { NotificationSetup } from "@/components/staff/NotificationSetup";
@@ -33,6 +33,7 @@ export default function StaffShiftPage() {
   const { staff } = useStaffSession();
   const { push } = useToast();
   const [reports, setReports] = useState<ShiftSummaryRow[] | null>(null);
+  const [reportsFailed, setReportsFailed] = useState(false);
 
   const [shift, setShift] = useState<ActiveShift | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -50,12 +51,16 @@ export default function StaffShiftPage() {
     setShift(r.data.shift);
   };
 
-  usePolling(() => load(), {
+  const { tick } = usePolling(() => load(), {
     activeMs: 15000,
     idleMs: 45000,
     immediate: false,
     enabled: !isAdmin,
   });
+
+  // The shell joins the open shift by itself (StaffShell): «В смене» shows it
+  // right away instead of at the next poll.
+  useEffect(() => subscribeStaffLiveSync(() => void tick()), [tick]);
 
   useEffect(() => {
     void load();
@@ -64,7 +69,12 @@ export default function StaffShiftPage() {
   // The manager's shift reports (the open shift on top, live).
   const loadReports = useCallback(async () => {
     const r = await listShiftReports();
-    if (r.ok) setReports(r.data.shifts.slice(0, 10));
+    if (r.ok) {
+      setReports(r.data.shifts.slice(0, 10));
+      setReportsFailed(false);
+    } else {
+      setReportsFailed(true);
+    }
   }, []);
 
   useEffect(() => {
@@ -96,6 +106,8 @@ export default function StaffShiftPage() {
     const r = await closeShift();
     setBusy(false);
     if (!r.ok) {
+      // The server's own text, as is: e.g. PENDING_PAYMENTS lists the tables
+      // with bills still waiting («Есть неподтверждённые счета: стол 3, 6…»).
       setErr(r.error || "Не удалось закрыть смену");
       return;
     }
@@ -121,7 +133,6 @@ export default function StaffShiftPage() {
   };
 
   const participants = shift?.participants ?? [];
-  const isInShift = !!staff && participants.some((p) => p.staffId === staff.id);
 
   if (isAdmin) {
     return (
@@ -175,12 +186,6 @@ export default function StaffShiftPage() {
             </div>
           ) : null}
 
-          {shift && !isInShift ? (
-            <button className={btnPrimary} disabled={busy} onClick={() => void run(joinShift, "Вы вошли в смену")}>
-              Войти в смену
-            </button>
-          ) : null}
-
           {shift && isManager ? (
             <button className={btnGhost} disabled={busy} onClick={() => void closeWithReport()}>
               Закрыть смену
@@ -215,7 +220,22 @@ export default function StaffShiftPage() {
         <div className={card}>
           <div className="text-[11px] font-semibold uppercase tracking-[0.16em] text-white/45">Статистика смен</div>
           <div className="mt-1">
-            {reports ? <ShiftReportList shifts={reports} /> : <div className="text-sm text-white/50">Загрузка…</div>}
+            {reports ? (
+              <ShiftReportList shifts={reports} />
+            ) : reportsFailed ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setReportsFailed(false);
+                  void loadReports();
+                }}
+                className="text-left text-sm text-red-200/80"
+              >
+                Не удалось загрузить. Повторить
+              </button>
+            ) : (
+              <div className="text-sm text-white/50">Загрузка…</div>
+            )}
           </div>
         </div>
       ) : null}

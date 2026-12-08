@@ -57,7 +57,8 @@ const recentAlerts = new Map<string, number>();
 
 function getAudioCtx(): AudioContext | null {
   try {
-    const Ctx = (window as any).AudioContext || (window as any).webkitAudioContext;
+    const Ctx =
+      window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!Ctx) return null;
     audioCtx = audioCtx ?? new Ctx();
     return audioCtx;

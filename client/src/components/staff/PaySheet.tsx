@@ -3,7 +3,8 @@
 import { useState } from "react";
 import { requestTablePayment, type StaffActiveTableDetails, type TablePerson } from "@/lib/staffApi";
 import { useToast } from "@/providers/toast";
-import { useEscapeToClose } from "@/lib/useModalA11y";
+import { StaffSheet } from "@/components/staff/StaffSheet";
+import { cashbackFor } from "@/lib/cashback";
 
 /**
  * «Рассчитать»: who pays (their account gets 10% cashback), what they pay —
@@ -32,7 +33,6 @@ export function PaySheet({
   onClose: () => void;
   onDone: () => void;
 }) {
-  useEscapeToClose(!!target, onClose);
   if (!target) return null;
   return <Sheet key={target.tableId} target={target} onClose={onClose} onDone={onDone} />;
 }
@@ -110,174 +110,169 @@ function Sheet({ target, onClose, onDone }: { target: PaySheetTarget; onClose: (
   );
 
   return (
-    <div className="fixed inset-0 z-[95] flex items-end justify-center" role="dialog" aria-modal="true">
-      <button type="button" aria-label="Закрыть" className="absolute inset-0 bg-black/60" onClick={onClose} />
+    <StaffSheet tableCode={target.tableCode} onClose={onClose} panelClassName="max-h-[88dvh] overflow-y-auto">
+      <div className="mt-1 text-lg font-semibold text-white">Рассчитать</div>
 
-      <div className="relative max-h-[88dvh] w-full max-w-md overflow-y-auto rounded-t-3xl border border-white/10 bg-[#0c0c11] p-4 staff-sheet-bottom">
-        <div className="text-[11px] tracking-[0.18em] text-white/40">СТОЛ {target.tableCode}</div>
-        <div className="mt-1 text-lg font-semibold text-white">Рассчитать</div>
-
-        {target.people.length ? (
-          <>
-            <div className="mt-3 text-xs font-semibold text-white/55">Кто платит · кэшбэк уйдёт ему</div>
-            <div className="mt-1.5 space-y-1.5">
-              {target.people.map((p) => (
-                <button key={p.sessionId} type="button" onClick={() => choosePayer(p.sessionId)} className={option(payer === p.sessionId)}>
-                  {dot(payer === p.sessionId)}
-                  <span className="min-w-0 truncate font-semibold">{p.name}</span>
-                  {p.card ? <span className="ml-auto shrink-0 text-[11px] text-white/45">карта …{p.card}</span> : null}
-                </button>
-              ))}
-              <button type="button" onClick={() => choosePayer(NONE)} className={option(payer === NONE)}>
-                {dot(payer === NONE)}
-                <span>Без аккаунта · без кэшбэка</span>
+      {target.people.length ? (
+        <>
+          <div className="mt-3 text-xs font-semibold text-white/55">Кто платит · кэшбэк уйдёт ему</div>
+          <div className="mt-1.5 space-y-1.5">
+            {target.people.map((p) => (
+              <button key={p.sessionId} type="button" onClick={() => choosePayer(p.sessionId)} className={option(payer === p.sessionId)}>
+                {dot(payer === p.sessionId)}
+                <span className="min-w-0 truncate font-semibold">{p.name}</span>
+                {p.card ? <span className="ml-auto shrink-0 text-[11px] text-white/45">карта …{p.card}</span> : null}
               </button>
-            </div>
+            ))}
+            <button type="button" onClick={() => choosePayer(NONE)} className={option(payer === NONE)}>
+              {dot(payer === NONE)}
+              <span>Без аккаунта · без кэшбэка</span>
+            </button>
+          </div>
 
-            {/* The chosen guest has cashback: one tap takes it off this bill. */}
-            {person && balance > 0 ? (
-              <button
-                type="button"
-                onClick={() => setUseCashback((value) => !value)}
+          {/* The chosen guest has cashback: one tap takes it off this bill. */}
+          {person && balance > 0 ? (
+            <button
+              type="button"
+              onClick={() => setUseCashback((value) => !value)}
+              className={[
+                "mt-2 flex w-full items-center justify-between gap-3 rounded-xl border px-3 py-2.5 text-left text-sm transition",
+                useCashback ? "border-emerald-400/60 bg-emerald-500/15" : "border-emerald-400/25 bg-emerald-500/[0.06]",
+              ].join(" ")}
+            >
+              <span className="text-emerald-100">
+                На счету <span className="font-semibold">{balance} Kč</span> кэшбэка
+              </span>
+              <span className="flex shrink-0 items-center gap-2 font-semibold text-white">
+                <span
+                  aria-hidden
+                  className={[
+                    "grid h-5 w-5 place-items-center rounded-md border text-[12px] font-bold",
+                    useCashback ? "border-emerald-300 bg-emerald-300 text-black" : "border-white/40",
+                  ].join(" ")}
+                >
+                  {useCashback ? "✓" : ""}
+                </span>
+                Списать
+              </span>
+            </button>
+          ) : null}
+        </>
+      ) : null}
+
+      <div className="mt-3 text-xs font-semibold text-white/55">Что оплачивает</div>
+      <div className="mt-1.5 grid grid-cols-2 gap-2">
+        <button type="button" onClick={() => setPart(false)} className={option(!part)}>
+          {dot(!part)}
+          <span>Весь счёт</span>
+        </button>
+        <button type="button" onClick={() => setPart(true)} className={option(part)}>
+          {dot(part)}
+          <span>Часть позиций</span>
+        </button>
+      </div>
+
+      {part ? (
+        <div className="mt-2 space-y-1.5">
+          {target.items.map((item) => {
+            const qty = picked[item.orderItemId];
+            return (
+              <div
+                key={item.orderItemId}
+                onClick={() => toggle(item.orderItemId, item.qty)}
                 className={[
-                  "mt-2 flex w-full items-center justify-between gap-3 rounded-xl border px-3 py-2.5 text-left text-sm transition",
-                  useCashback ? "border-emerald-400/60 bg-emerald-500/15" : "border-emerald-400/25 bg-emerald-500/[0.06]",
+                  "flex cursor-pointer items-start justify-between gap-3 rounded-xl px-3 py-2 text-sm text-white/85",
+                  qty ? "bg-white/15 ring-1 ring-white/40" : "bg-black/25",
                 ].join(" ")}
               >
-                <span className="text-emerald-100">
-                  На счету <span className="font-semibold">{balance} Kč</span> кэшбэка
-                </span>
-                <span className="flex shrink-0 items-center gap-2 font-semibold text-white">
+                <div className="flex min-w-0 items-start gap-2.5">
                   <span
                     aria-hidden
                     className={[
-                      "grid h-5 w-5 place-items-center rounded-md border text-[12px] font-bold",
-                      useCashback ? "border-emerald-300 bg-emerald-300 text-black" : "border-white/40",
+                      "mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-md border text-[12px] font-bold",
+                      qty ? "border-white bg-white text-black" : "border-white/30",
                     ].join(" ")}
                   >
-                    {useCashback ? "✓" : ""}
+                    {qty ? "✓" : ""}
                   </span>
-                  Списать
-                </span>
-              </button>
-            ) : null}
-          </>
-        ) : null}
-
-        <div className="mt-3 text-xs font-semibold text-white/55">Что оплачивает</div>
-        <div className="mt-1.5 grid grid-cols-2 gap-2">
-          <button type="button" onClick={() => setPart(false)} className={option(!part)}>
-            {dot(!part)}
-            <span>Весь счёт</span>
-          </button>
-          <button type="button" onClick={() => setPart(true)} className={option(part)}>
-            {dot(part)}
-            <span>Часть позиций</span>
-          </button>
-        </div>
-
-        {part ? (
-          <div className="mt-2 space-y-1.5">
-            {target.items.map((item) => {
-              const qty = picked[item.orderItemId];
-              return (
-                <div
-                  key={item.orderItemId}
-                  onClick={() => toggle(item.orderItemId, item.qty)}
-                  className={[
-                    "flex cursor-pointer items-start justify-between gap-3 rounded-xl px-3 py-2 text-sm text-white/85",
-                    qty ? "bg-white/15 ring-1 ring-white/40" : "bg-black/25",
-                  ].join(" ")}
-                >
-                  <div className="flex min-w-0 items-start gap-2.5">
-                    <span
-                      aria-hidden
-                      className={[
-                        "mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-md border text-[12px] font-bold",
-                        qty ? "border-white bg-white text-black" : "border-white/30",
-                      ].join(" ")}
-                    >
-                      {qty ? "✓" : ""}
-                    </span>
-                    <div className="min-w-0">
-                      <div className="truncate">
-                        {item.name} × {item.qty}
-                      </div>
-                      {qty && item.qty > 1 ? (
-                        <div className="mt-1.5 flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            type="button"
-                            aria-label="Меньше"
-                            disabled={qty <= 1}
-                            onClick={() => setPicked((c) => ({ ...c, [item.orderItemId]: Math.max(1, qty - 1) }))}
-                            className="grid h-7 w-7 place-items-center rounded-lg bg-white/10 text-white disabled:opacity-30"
-                          >
-                            −
-                          </button>
-                          <span className="w-14 text-center text-xs font-semibold tabular-nums">
-                            {qty} из {item.qty}
-                          </span>
-                          <button
-                            type="button"
-                            aria-label="Больше"
-                            disabled={qty >= item.qty}
-                            onClick={() => setPicked((c) => ({ ...c, [item.orderItemId]: Math.min(item.qty, qty + 1) }))}
-                            className="grid h-7 w-7 place-items-center rounded-lg bg-white/10 text-white disabled:opacity-30"
-                          >
-                            +
-                          </button>
-                        </div>
-                      ) : null}
+                  <div className="min-w-0">
+                    <div className="truncate">
+                      {item.name} × {item.qty}
                     </div>
+                    {qty && item.qty > 1 ? (
+                      <div className="mt-1.5 flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          aria-label="Меньше"
+                          disabled={qty <= 1}
+                          onClick={() => setPicked((c) => ({ ...c, [item.orderItemId]: Math.max(1, qty - 1) }))}
+                          className="grid h-7 w-7 place-items-center rounded-lg bg-white/10 text-white disabled:opacity-30"
+                        >
+                          −
+                        </button>
+                        <span className="w-14 text-center text-xs font-semibold tabular-nums">
+                          {qty} из {item.qty}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label="Больше"
+                          disabled={qty >= item.qty}
+                          onClick={() => setPicked((c) => ({ ...c, [item.orderItemId]: Math.min(item.qty, qty + 1) }))}
+                          className="grid h-7 w-7 place-items-center rounded-lg bg-white/10 text-white disabled:opacity-30"
+                        >
+                          +
+                        </button>
+                      </div>
+                    ) : null}
                   </div>
-                  <span className="shrink-0 text-white/70">{(qty || item.qty) * item.unitPriceCzk} Kč</span>
                 </div>
-              );
-            })}
-          </div>
-        ) : null}
-
-        <div className="mt-3 flex items-end justify-between border-t border-white/10 pt-3">
-          <span className="text-[11px] uppercase tracking-[0.14em] text-white/50">К оплате</span>
-          <span className="text-2xl font-bold tabular-nums text-white">{due} Kč</span>
+                <span className="shrink-0 text-white/70">{(qty || item.qty) * item.unitPriceCzk} Kč</span>
+              </div>
+            );
+          })}
         </div>
-        {applied > 0 ? (
-          <div className="mt-1 text-right text-xs text-white/55">
-            счёт {total} Kč − кэшбэк {applied} Kč
-          </div>
-        ) : null}
-        {person && due > 0 ? (
-          <div className="mt-1 text-right text-xs text-emerald-200/80">
-            начислится {person.name}: {Math.floor((due * 10) / 100)} Kč
-          </div>
-        ) : null}
+      ) : null}
 
-        <div className="mt-3 grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            disabled={busy || total <= 0}
-            onClick={() => void submit("CARD")}
-            className="h-11 rounded-xl bg-white text-sm font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
-          >
-            Картой
-          </button>
-          <button
-            type="button"
-            disabled={busy || total <= 0}
-            onClick={() => void submit("CASH")}
-            className="h-11 rounded-xl bg-white text-sm font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
-          >
-            Наличными
-          </button>
+      <div className="mt-3 flex items-end justify-between border-t border-white/10 pt-3">
+        <span className="text-[11px] uppercase tracking-[0.14em] text-white/50">К оплате</span>
+        <span className="text-2xl font-bold tabular-nums text-white">{due} Kč</span>
+      </div>
+      {applied > 0 ? (
+        <div className="mt-1 text-right text-xs text-white/55">
+          счёт {total} Kč − кэшбэк {applied} Kč
         </div>
+      ) : null}
+      {person && due > 0 ? (
+        <div className="mt-1 text-right text-xs text-emerald-200/80">
+          начислится {person.name}: {cashbackFor(due)} Kč
+        </div>
+      ) : null}
+
+      <div className="mt-3 grid grid-cols-2 gap-2">
         <button
           type="button"
-          onClick={onClose}
-          className="mt-2 h-11 w-full rounded-xl border border-white/10 text-sm font-semibold text-white/75"
+          disabled={busy || total <= 0}
+          onClick={() => void submit("CARD")}
+          className="h-11 rounded-xl bg-white text-sm font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
         >
-          Отмена
+          Картой
+        </button>
+        <button
+          type="button"
+          disabled={busy || total <= 0}
+          onClick={() => void submit("CASH")}
+          className="h-11 rounded-xl bg-white text-sm font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
+        >
+          Наличными
         </button>
       </div>
-    </div>
+      <button
+        type="button"
+        onClick={onClose}
+        className="mt-2 h-11 w-full rounded-xl border border-white/10 text-sm font-semibold text-white/75"
+      >
+        Отмена
+      </button>
+    </StaffSheet>
   );
 }

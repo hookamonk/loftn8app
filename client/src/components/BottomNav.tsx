@@ -70,12 +70,10 @@ function Item({
   href,
   label,
   icon,
-  badge,
 }: {
   href: string;
   label: string;
   icon: "menu" | "cart" | "call" | "profile";
-  badge?: number;
 }) {
   const pathname = usePathname();
   const active = isActivePath(pathname, href);
@@ -93,11 +91,6 @@ function Item({
         ].join(" ")}
       >
         <Icon name={icon} active={active} />
-        {badge && badge > 0 ? (
-          <div className="absolute -right-1 -top-1 rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-black shadow">
-            {badge}
-          </div>
-        ) : null}
       </div>
 
       <div className={active ? "text-[11px] font-semibold text-gold" : "text-[11px] text-white/65"}>
@@ -124,7 +117,7 @@ export function BottomNav() {
 
     return [
       { href: "/menu", label: isCz ? "Menu" : "Menu", icon: "menu" as const },
-      { href: "/cart", label: isCz ? "Účet" : "Cart", icon: "cart" as const },
+      { href: "/cart", label: isCz ? "Účet" : "Bill", icon: "cart" as const },
       { href: "/call", label: isCz ? "Obsluha" : "Staff", icon: "call" as const },
       { href: "/profile", label: isCz ? "Profil" : "Profile", icon: "profile" as const },
     ];
@@ -141,7 +134,7 @@ export function BottomNav() {
             ].join(" ")}
           >
             {nav.map((x) => (
-              <Item key={x.href} href={x.href} label={x.label} icon={x.icon} badge={(x as any).badge} />
+              <Item key={x.href} href={x.href} label={x.label} icon={x.icon} />
             ))}
           </div>
         </div>

@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
-import { listActiveTables, openTable, type StaffActiveTable, type StaffFreeTable } from "@/lib/staffApi";
+import { isNoShift, listActiveTables, openTable, type StaffActiveTable, type StaffFreeTable } from "@/lib/staffApi";
 import { usePolling } from "@/lib/usePolling";
 import { useScreenRefresh } from "@/lib/staffScreenRefresh";
 import { subscribeStaffLiveSync } from "@/lib/staffLiveSync";
@@ -61,6 +61,13 @@ export default function StaffTablesPage() {
     if (!silent) setLoading(false);
     if (seq < appliedSeqRef.current) return;
     appliedSeqRef.current = seq;
+
+    // No open shift: no tables to show — empty board, no error.
+    if (isNoShift(result)) {
+      setTables([]);
+      setFreeTables([]);
+      return;
+    }
 
     if (!result.ok) {
       setErr(result.error);
@@ -209,6 +216,7 @@ export default function StaffTablesPage() {
           </div>
         </div>
       ) : null}
+
     </div>
   );
 }

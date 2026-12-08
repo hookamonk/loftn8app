@@ -12,7 +12,6 @@ export type VenueOption = {
   slug: VenueSlug;
   name: string;
   shortName: string;
-  internalSlug?: string;
 };
 
 const DEFAULT_VENUE_SLUG: VenueSlug = "loft-zizkov";
@@ -20,9 +19,6 @@ const GUEST_STORAGE_KEY = "selectedGuestVenueSlug";
 const LEGACY_STORAGE_KEY = "selectedVenueSlug";
 const STAFF_STORAGE_KEY = "selectedStaffVenueSlug";
 const TABLE_STORAGE_KEY = "tableCode";
-const CATALOG_STORAGE_KEY = "loftn8VenueCatalog";
-
-let venueCatalogCache: VenueOption[] | null = null;
 
 const VENUE_ALIAS_MAP: Record<string, VenueSlug> = {
   pilot: "loft-zizkov",
@@ -47,95 +43,8 @@ function normalizeVenueSlug(raw?: string | null): VenueSlug {
   return resolveVenueSlug(raw) ?? DEFAULT_VENUE_SLUG;
 }
 
-function byDefaultOrder(options: VenueOption[]) {
-  const rank = new Map(VENUE_OPTIONS.map((venue, index) => [venue.slug, index]));
-  return [...options].sort((a, b) => (rank.get(a.slug) ?? 999) - (rank.get(b.slug) ?? 999));
-}
-
-function normalizeVenueCatalog(input: unknown): VenueOption[] {
-  if (!Array.isArray(input)) return [...VENUE_OPTIONS];
-
-  const deduped = new Map<VenueSlug, VenueOption>();
-  for (const item of input) {
-    if (!item || typeof item !== "object") continue;
-
-    const rawSlug = "slug" in item ? (item as any).slug : null;
-    const slug = normalizeVenueSlug(rawSlug);
-    if (deduped.has(slug)) continue;
-
-    const fallback = VENUE_OPTIONS.find((venue) => venue.slug === slug);
-    deduped.set(slug, {
-      slug,
-      name: fallback?.name ?? "LOFT№8 Žižkov",
-      shortName: fallback?.shortName ?? "Žižkov",
-      internalSlug:
-        typeof (item as any).internalSlug === "string" && (item as any).internalSlug.trim()
-          ? String((item as any).internalSlug).trim()
-          : undefined,
-    });
-  }
-
-  for (const fallback of VENUE_OPTIONS) {
-    if (!deduped.has(fallback.slug)) {
-      deduped.set(fallback.slug, { ...fallback });
-    }
-  }
-
-  return byDefaultOrder(Array.from(deduped.values()));
-}
-
-function readStoredCatalog(): VenueOption[] | null {
-  if (typeof window === "undefined") return null;
-
-  try {
-    const raw = window.localStorage.getItem(CATALOG_STORAGE_KEY);
-    if (!raw) return null;
-    return normalizeVenueCatalog(JSON.parse(raw));
-  } catch {
-    return null;
-  }
-}
-
-function writeStoredCatalog(catalog: VenueOption[]) {
-  if (typeof window === "undefined") return;
-
-  try {
-    window.localStorage.setItem(CATALOG_STORAGE_KEY, JSON.stringify(catalog));
-  } catch {
-    // ignore storage failures
-  }
-}
-
 export function getVenueCatalog(): VenueOption[] {
-  if (venueCatalogCache) return venueCatalogCache;
-
-  const stored = readStoredCatalog();
-  venueCatalogCache = stored ?? [...VENUE_OPTIONS];
-  return venueCatalogCache;
-}
-
-export async function refreshVenueCatalog(): Promise<VenueOption[]> {
-  if (typeof window === "undefined") return getVenueCatalog();
-
-  try {
-    const res = await fetch("/api/guest/branches", {
-      method: "GET",
-      credentials: "include",
-      headers: { "Content-Type": "application/json" },
-    });
-
-    if (!res.ok) {
-      return getVenueCatalog();
-    }
-
-    const data = await res.json();
-    const catalog = normalizeVenueCatalog(data?.branches);
-    venueCatalogCache = catalog;
-    writeStoredCatalog(catalog);
-    return catalog;
-  } catch {
-    return getVenueCatalog();
-  }
+  return [...VENUE_OPTIONS];
 }
 
 function readStoredSlug(key: string): VenueSlug | null {
@@ -236,6 +145,12 @@ export function setStaffVenueSlug(slug: string | null) {
 export function getVenueName(raw?: string | null) {
   const slug = normalizeVenueSlug(raw ?? getVenueSlug());
   return getVenueCatalog().find((venue) => venue.slug === slug)?.name ?? "LOFT№8 Žižkov";
+}
+
+/** A staff account's venue name without the brand: «LOFT№8 Nekázanka» → «Nekázanka». */
+export function shortVenueName(name?: string | null) {
+  if (!name) return "";
+  return name.replace(/^(LOFT\s*№\s*8|LoftN8|Loft N8|LOFT N8)\s*/i, "").trim();
 }
 
 export function getVenueShortName(raw?: string | null) {

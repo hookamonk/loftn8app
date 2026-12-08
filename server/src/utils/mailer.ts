@@ -73,24 +73,39 @@ export async function verifyEmailTransport() {
   await getTransport().verify();
 }
 
+/** Guest names and the sender name are user / env input: never raw HTML. */
+function escapeHtml(value: string) {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 export async function sendGuestOtpEmail(params: {
   to: string;
   guestName?: string | null;
   code: string;
   purpose?: "verification" | "password-reset";
+  /** How long the code is valid — the real OTP TTL of the caller. */
+  ttlMinutes: number;
 }) {
   const appName = env.SMTP_FROM_NAME || "LOFT№8";
   const guestName = String(params.guestName ?? "").trim();
   const greeting = guestName ? `Hello, ${guestName}` : "Hello";
   const isReset = (params.purpose ?? "verification") === "password-reset";
+  const validFor = `This code is valid for ${params.ttlMinutes} minutes.`;
 
   const subject = isReset ? `${appName} password reset code` : `${appName} verification code`;
-  const intro = isReset
-    ? `Your password reset code for ${appName}:`
-    : `Your verification code for ${appName}:`;
+  const introLead = isReset ? "Your password reset code for" : "Your verification code for";
+  const intro = `${introLead} ${appName}:`;
   const footer = isReset
     ? "If you did not request a password reset, you can ignore this email."
     : "If you did not request this code, you can ignore this email.";
+
+  const htmlGreeting = guestName ? `Hello, ${escapeHtml(guestName)}` : "Hello";
+  const htmlIntro = `${introLead} <strong>${escapeHtml(appName)}</strong>:`;
 
   try {
     await getTransport().sendMail({
@@ -103,18 +118,18 @@ export async function sendGuestOtpEmail(params: {
         intro,
         params.code,
         "",
-        "This code is valid for 10 minutes.",
+        validFor,
         "",
         footer,
       ].join("\n"),
       html: `
         <div style="font-family:Arial,sans-serif;line-height:1.6;color:#111">
-          <p>${greeting}!</p>
-          <p>${intro.replace(appName, `<strong>${appName}</strong>`)}</p>
+          <p>${htmlGreeting}!</p>
+          <p>${htmlIntro}</p>
           <div style="display:inline-block;padding:14px 18px;border-radius:12px;background:#111;color:#fff;font-size:28px;font-weight:700;letter-spacing:6px;">
-            ${params.code}
+            ${escapeHtml(params.code)}
           </div>
-          <p style="margin-top:16px;">This code is valid for 10 minutes.</p>
+          <p style="margin-top:16px;">${validFor}</p>
           <p style="color:#666;">${footer}</p>
         </div>
       `,

@@ -670,11 +670,19 @@ export async function cancelOrderLine(params: {
       parentItemId: true,
       menuItem: { select: { name: true, nameCs: true } },
       ticket: { select: { status: true } },
-      order: { select: { status: true, tableId: true, table: { select: { venueId: true } } } },
+      order: {
+        select: { status: true, tableId: true, table: { select: { venueId: true } }, session: { select: { shiftId: true } } },
+      },
     },
   });
 
-  if (!item || item.orderId !== params.orderId || item.order.table.venueId !== params.venueId) {
+  // Only a line of this shift: the paid / on-a-bill checks below are scoped to it.
+  if (
+    !item ||
+    item.orderId !== params.orderId ||
+    item.order.table.venueId !== params.venueId ||
+    item.order.session?.shiftId !== params.shiftId
+  ) {
     throw new HttpError(404, "ITEM_NOT_FOUND", "Позиция не найдена");
   }
   if (item.parentItemId) {

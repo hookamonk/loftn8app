@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { api } from "@/lib/api";
+import { guestErrorText } from "@/lib/guestErrors";
 import { consumeAnonBypassAuthOnce } from "@/lib/guestFlow";
 import { getStoredVenueSlug, getVenueCatalog, resolveVenueSlug, setVenueSlug, type VenueSlug } from "@/lib/venue";
 import { useSession } from "@/providers/session";
@@ -41,7 +42,8 @@ export default function TableEntry() {
   const searchParams = useSearchParams();
   const { setTableCode, restoreSession } = useSession();
   const { isCz } = useI18n();
-  const [err, setErr] = useState<string | null>(null);
+  // The failure itself: its text is picked in the guest's language at render.
+  const [err, setErr] = useState<{ error: unknown } | null>(null);
   // A link without the venue on a phone that has never chosen one: ask, never guess.
   const [askVenue, setAskVenue] = useState(false);
   const [pickedVenue, setPickedVenue] = useState<VenueSlug | null>(null);
@@ -104,7 +106,7 @@ export default function TableEntry() {
         router.replace("/auth");
       } catch (e: unknown) {
         startedFor.current = null;
-        setErr(e instanceof Error && e.message ? e.message : isCz ? "Nepodařilo se otevřít stůl" : "Failed to create session");
+        setErr({ error: e });
       }
     };
 
@@ -154,7 +156,7 @@ export default function TableEntry() {
 
           {err ? (
             <div className="mt-4 rounded-2xl border border-red-400/25 bg-red-500/10 p-3 text-sm text-red-200">
-              {err}
+              {guestErrorText(err.error, isCz)}
             </div>
           ) : null}
         </div>

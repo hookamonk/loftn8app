@@ -9,8 +9,8 @@ import { notifyPaymentRequested, notifyPaymentMethodChanged } from "../staff/pus
 import { emitGuestEvent } from "../guest/guestEvents";
 import { HttpError } from "../../utils/httpError";
 import { summarizeLoyalty } from "../../utils/loyalty";
-import { latestLegacyPaymentCutoff, paidQtyByOrderItemId } from "./paymentAllocation";
-import { attachSessionToActiveShiftIfNeeded } from "../staff/shiftCache";
+import { unpaidLines } from "./paymentAllocation";
+import { attachSessionToOpenShiftOrThrow } from "../staff/shiftCache";
 import { emitStaffEvent } from "../staff/staffEvents";
 
 export const paymentsRouter = Router();
@@ -31,6 +31,8 @@ const RequestPaymentSchema = z.object({
         qty: z.number().int().min(1),
       })
     )
+    .min(1)
+    .max(300)
     .optional(),
 });
 
@@ -41,10 +43,21 @@ paymentsRouter.post(
   validate(RequestPaymentSchema),
   asyncHandler(async (req, res) => {
     const session = req.guestSession!;
-    const attachedSession = await attachSessionToActiveShiftIfNeeded(session.id);
+    // Without an open shift the bill would span the table's whole history.
+    const attachedSession = await attachSessionToOpenShiftOrThrow(session.id);
+    const shiftId = attachedSession.shiftId;
 
     const body = req.body as z.infer<typeof RequestPaymentSchema>;
-    const sessionWithUser = await (prisma as any).guestSession.findUnique({
+    if (body.items) {
+      const seen = new Set<string>();
+      for (const line of body.items) {
+        if (seen.has(line.orderItemId)) {
+          throw new HttpError(400, "DUPLICATE_LINE", "The same item is selected twice");
+        }
+        seen.add(line.orderItemId);
+      }
+    }
+    const sessionWithUser = await prisma.guestSession.findUnique({
       where: { id: session.id },
       select: {
         userId: true,
@@ -53,14 +66,10 @@ paymentsRouter.post(
           select: {
             venueId: true,
             orders: {
-              where: attachedSession.shiftId
-                ? {
-                    table: { venueId: session.table.venueId },
-                    session: { shiftId: attachedSession.shiftId },
-                  }
-                : {
-                    table: { venueId: session.table.venueId },
-                  },
+              where: {
+                table: { venueId: session.table.venueId },
+                session: { shiftId },
+              },
               orderBy: { createdAt: "asc" },
               select: {
                 id: true,
@@ -73,7 +82,7 @@ paymentsRouter.post(
                     priceCzk: true,
                     comment: true,
                     menuItem: {
-                      select: { id: true, name: true },
+                      select: { id: true, name: true, nameCs: true },
                     },
                   },
                 },
@@ -83,11 +92,7 @@ paymentsRouter.post(
               where: {
                 status: "CONFIRMED",
                 table: { venueId: session.table.venueId },
-                ...(attachedSession.shiftId
-                  ? {
-                      session: { shiftId: attachedSession.shiftId },
-                    }
-                  : {}),
+                session: { shiftId },
               },
               select: {
                 id: true,
@@ -125,7 +130,7 @@ paymentsRouter.post(
 
     // The bill can only be settled once everything is ready — block payment
     // while any active order is still being prepared (NEW/ACCEPTED/IN_PROGRESS).
-    const tableOrders = (sessionWithUser?.table?.orders as any[]) ?? [];
+    const tableOrders = sessionWithUser?.table?.orders ?? [];
     const hasUnreadyOrder = tableOrders.some(
       (o: any) => o.status !== "CANCELLED" && o.status !== "DELIVERED"
     );
@@ -135,49 +140,31 @@ paymentsRouter.post(
 
     const loyalty = summarizeLoyalty(sessionWithUser?.user?.loyaltyTransactions ?? []);
     const canUseLoyalty = Boolean(body.useLoyalty) && loyalty.availableCzk > 0;
-    const legacyCutoff = latestLegacyPaymentCutoff(sessionWithUser?.table?.payments ?? []);
-    const paidQtyMap = paidQtyByOrderItemId(sessionWithUser?.table?.payments ?? []);
-
-    const payableItems = (((sessionWithUser?.table?.orders as any[]) ?? [])
-      .filter((order: any) => {
-        if (order.status === "CANCELLED") return false;
-        if (!legacyCutoff) return true;
-        return new Date(order.createdAt).getTime() > legacyCutoff;
-      })
-      .flatMap((order: any) =>
-        order.items
-          .map((item: any) => {
-            // A free line (a side punched to a dish, 0 Kč) is never owed.
-            if (item.priceCzk <= 0) return null;
-            const remainingQty = Math.max(item.qty - (paidQtyMap.get(item.id) ?? 0), 0);
-            if (remainingQty <= 0) return null;
-
-            return {
-              orderItemId: item.id,
-              menuItemId: item.menuItem.id,
-              name: item.menuItem.name,
-              qty: remainingQty,
-              unitPriceCzk: item.priceCzk,
-              totalCzk: remainingQty * item.priceCzk,
-              comment: item.comment ?? undefined,
-            };
-          })
-          .filter(Boolean)
-      )) as Array<{
+    const payableItems: Array<{
       orderItemId: string;
       menuItemId: number;
       name: string;
+      nameCs: string | null;
       qty: number;
       unitPriceCzk: number;
       totalCzk: number;
       comment?: string;
-    }>;
+    }> = unpaidLines(tableOrders, sessionWithUser?.table?.payments ?? []).map(({ item, qty }) => ({
+      orderItemId: item.id,
+      menuItemId: item.menuItem.id,
+      name: item.menuItem.name,
+      nameCs: item.menuItem.nameCs ?? null,
+      qty,
+      unitPriceCzk: item.priceCzk,
+      totalCzk: qty * item.priceCzk,
+      comment: item.comment ?? undefined,
+    }));
 
     if (!payableItems.length) {
       throw new HttpError(409, "NOTHING_TO_PAY", "Nothing left to pay in this tab");
     }
 
-    const requestedItems = body.items?.length
+    const requestedItems = body.items
       ? body.items
       : payableItems.map((item) => ({ orderItemId: item.orderItemId, qty: item.qty }));
 
@@ -195,6 +182,7 @@ paymentsRouter.post(
         orderItemId: source.orderItemId,
         menuItemId: source.menuItemId,
         name: source.name,
+        nameCs: source.nameCs,
         qty: selected.qty,
         unitPriceCzk: source.unitPriceCzk,
         totalCzk: selected.qty * source.unitPriceCzk,
@@ -209,25 +197,58 @@ paymentsRouter.post(
 
     const tipCzk = body.tipCzk ?? 0;
 
-    const existing = await prisma.paymentRequest.findFirst({
-      where: {
-        tableId: session.tableId,
-        table: { venueId: session.table.venueId },
-        status: "PENDING",
-        ...(attachedSession.shiftId
-          ? {
-              session: { shiftId: attachedSession.shiftId },
-            }
-          : {}),
-      },
-      orderBy: { createdAt: "desc" },
-    });
+    // One PENDING bill per table: "find the open one → update it, or create"
+    // runs under a lock on the table row, so two phones (or a phone and the
+    // waiter) asking at the same moment can't both create a bill.
+    const { payment, reused } = await prisma.$transaction(async (tx) => {
+      // NO KEY UPDATE: serialises bill writers on this table but doesn't block
+      // orders / calls / sessions being inserted for it (their FK check).
+      await tx.$queryRaw`SELECT id FROM "Table" WHERE id = ${session.tableId} FOR NO KEY UPDATE`;
+      // The shift must still be open — and stays open until we commit: shift
+      // close updates this row, so it waits for us and then sees this bill.
+      const openShift = await tx.$queryRaw<unknown[]>`SELECT 1 FROM "Shift" WHERE id = ${shiftId} AND status = 'OPEN' FOR SHARE`;
+      if (openShift.length === 0) {
+        throw new HttpError(409, "SHIFT_NOT_OPEN", "No active shift");
+      }
 
-    if (existing) {
-      const updatedExisting = await (prisma as any).paymentRequest.update({
-        where: { id: existing.id },
+      const existing = await tx.paymentRequest.findFirst({
+        where: {
+          tableId: session.tableId,
+          table: { venueId: session.table.venueId },
+          status: "PENDING",
+          session: { shiftId },
+        },
+        orderBy: { createdAt: "desc" },
+        select: { id: true },
+      });
+
+      if (existing) {
+        // Guarded write: staff may have cancelled it a moment ago.
+        const updated = await tx.paymentRequest.updateMany({
+          where: { id: existing.id, status: "PENDING" },
+          data: {
+            sessionId: session.id,
+            method: body.method,
+            billTotalCzk,
+            useLoyalty: canUseLoyalty,
+            tipCzk,
+            itemsJson: selection,
+          },
+        });
+        if (updated.count > 0) {
+          return {
+            payment: await tx.paymentRequest.findUniqueOrThrow({ where: { id: existing.id } }),
+            reused: true,
+          };
+        }
+        // It was cancelled a moment ago: no open bill any more, so a new one
+        // is created below (safe — we still hold the table lock).
+      }
+
+      const created = await tx.paymentRequest.create({
         data: {
           sessionId: session.id,
+          tableId: session.tableId,
           method: body.method,
           billTotalCzk,
           useLoyalty: canUseLoyalty,
@@ -235,30 +256,13 @@ paymentsRouter.post(
           itemsJson: selection,
         },
       });
+      return { payment: created, reused: false };
+    }, { timeout: 15000, maxWait: 5000 });
 
-      emitGuestEvent(session.tableId, "payment-requested");
-      // Always notify staff — even when we reused an existing PENDING row — so a
-      // (re)submitted payment never goes unannounced.
-      void notifyPaymentRequested(updatedExisting.id).catch((e) => {
-        console.warn("push notifyPaymentRequested (update) failed", e);
-      });
-      return res.json({ ok: true, payment: updatedExisting });
-    }
-
-    const payment = await (prisma as any).paymentRequest.create({
-      data: {
-        sessionId: session.id,
-        tableId: session.tableId,
-        method: body.method,
-        billTotalCzk,
-        useLoyalty: canUseLoyalty,
-        tipCzk,
-        itemsJson: selection,
-      },
-    });
-
+    // Always notify staff — even when we reused an existing PENDING row — so a
+    // (re)submitted payment never goes unannounced.
     void notifyPaymentRequested(payment.id).catch((e) => {
-      console.warn("push notifyPaymentRequested failed", e);
+      console.warn(reused ? "push notifyPaymentRequested (update) failed" : "push notifyPaymentRequested failed", e);
     });
 
     emitGuestEvent(session.tableId, "payment-requested");
@@ -266,6 +270,36 @@ paymentsRouter.post(
     res.json({ ok: true, payment });
   })
 );
+
+/** The guest's own bill still waiting for staff (this shift). */
+function findOwnPendingPayment(
+  session: { id: string; tableId: number; table: { venueId: number } },
+  shiftId: string
+) {
+  return prisma.paymentRequest.findFirst({
+    where: {
+      sessionId: session.id,
+      tableId: session.tableId,
+      table: { venueId: session.table.venueId },
+      status: "PENDING",
+      session: { shiftId },
+    },
+    orderBy: { createdAt: "desc" },
+    select: { id: true },
+  });
+}
+
+/**
+ * Change a bill only while it is still PENDING — in one guarded write, so a
+ * confirmation or cancellation that just happened is never overwritten.
+ */
+async function updatePendingPayment(id: string, data: { method?: "CARD" | "CASH"; tipCzk?: number }) {
+  const updated = await prisma.paymentRequest.updateMany({ where: { id, status: "PENDING" }, data });
+  if (updated.count === 0) {
+    throw new HttpError(409, "PAYMENT_NOT_PENDING", "Payment request is not pending");
+  }
+  return prisma.paymentRequest.findUniqueOrThrow({ where: { id } });
+}
 
 // Guest changes the method of their own PENDING payment (card ↔ cash) without
 // re-selecting items — keeps the existing bill/selection.
@@ -279,27 +313,14 @@ paymentsRouter.post(
   asyncHandler(async (req, res) => {
     const session = req.guestSession!;
     const { method } = req.body as z.infer<typeof ChangeMethodSchema>;
-    const attachedSession = await attachSessionToActiveShiftIfNeeded(session.id);
+    const attachedSession = await attachSessionToOpenShiftOrThrow(session.id);
 
-    const existing = await prisma.paymentRequest.findFirst({
-      where: {
-        sessionId: session.id,
-        tableId: session.tableId,
-        table: { venueId: session.table.venueId },
-        status: "PENDING",
-        ...(attachedSession.shiftId ? { session: { shiftId: attachedSession.shiftId } } : {}),
-      },
-      orderBy: { createdAt: "desc" },
-    });
-
+    const existing = await findOwnPendingPayment(session, attachedSession.shiftId);
     if (!existing) {
       throw new HttpError(404, "NO_PENDING_PAYMENT", "No pending payment to update");
     }
 
-    const updated = await (prisma as any).paymentRequest.update({
-      where: { id: existing.id },
-      data: { method },
-    });
+    const updated = await updatePendingPayment(existing.id, { method });
 
     emitGuestEvent(session.tableId, "payment-method-changed");
     void notifyPaymentMethodChanged(updated.id).catch((e) => {
@@ -322,27 +343,14 @@ paymentsRouter.post(
   asyncHandler(async (req, res) => {
     const session = req.guestSession!;
     const { tipCzk } = req.body as z.infer<typeof ChangeTipSchema>;
-    const attachedSession = await attachSessionToActiveShiftIfNeeded(session.id);
+    const attachedSession = await attachSessionToOpenShiftOrThrow(session.id);
 
-    const existing = await prisma.paymentRequest.findFirst({
-      where: {
-        sessionId: session.id,
-        tableId: session.tableId,
-        table: { venueId: session.table.venueId },
-        status: "PENDING",
-        ...(attachedSession.shiftId ? { session: { shiftId: attachedSession.shiftId } } : {}),
-      },
-      orderBy: { createdAt: "desc" },
-    });
-
+    const existing = await findOwnPendingPayment(session, attachedSession.shiftId);
     if (!existing) {
       throw new HttpError(404, "NO_PENDING_PAYMENT", "No pending payment to update");
     }
 
-    const updated = await prisma.paymentRequest.update({
-      where: { id: existing.id },
-      data: { tipCzk },
-    });
+    const updated = await updatePendingPayment(existing.id, { tipCzk });
 
     emitGuestEvent(session.tableId, "payment-tip-changed");
     // Silent refresh for the staff table screen — no push, no beep.

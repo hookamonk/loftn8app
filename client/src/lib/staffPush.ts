@@ -1,7 +1,5 @@
-import type { ApiResult } from "@/lib/staffApi";
+import { fetchJson, type ApiResult } from "@/lib/staffApi";
 import { primeAlerts } from "@/lib/staffAlerts";
-import { getStaffVenueSlug } from "@/lib/venue";
-import { getStaffDeviceId } from "@/lib/staffDevice";
 import {
   SW_URL,
   detectPlatform,
@@ -19,8 +17,6 @@ import {
 export type { PushPlatform };
 export { detectPlatform, ensureServiceWorker, isAppleMobile, isIosThirdPartyBrowser, isStandaloneMode };
 
-const API_BASE = "/api";
-
 export type PushState =
   /** Browser has no Push API at all (very old browser, or iOS < 16.4). */
   | { status: "unsupported"; platform: PushPlatform; reason: string }
@@ -35,54 +31,20 @@ export type PushState =
   /** Fully working. */
   | { status: "on"; platform: PushPlatform };
 
-async function apiFetch<T>(path: string, init?: RequestInit): Promise<ApiResult<T>> {
-  const venueSlug = typeof window !== "undefined" ? getStaffVenueSlug() : undefined;
-
-  try {
-    const res = await fetch(`${API_BASE}${path}`, {
-      ...init,
-      credentials: "include",
-      headers: {
-        "Content-Type": "application/json",
-        ...(venueSlug ? { "X-Venue-Slug": venueSlug } : {}),
-        "X-Staff-Device": getStaffDeviceId(),
-        ...(init?.headers || {}),
-      },
-    });
-
-    const text = await res.text();
-    let json: any = null;
-    try {
-      json = text ? JSON.parse(text) : null;
-    } catch {
-      // non-JSON response
-    }
-
-    if (!res.ok) {
-      const msg = (json && (json.message || json.error)) || `HTTP_${res.status}`;
-      return { ok: false, error: msg, status: res.status };
-    }
-
-    return { ok: true, data: json as T };
-  } catch {
-    return { ok: false, error: "NETWORK_ERROR", status: 0 };
-  }
-}
-
 let cachedVapidKey: string | null = null;
 
 export async function getVapidKey(): Promise<ApiResult<{ publicKey: string }>> {
   if (cachedVapidKey) return { ok: true, data: { publicKey: cachedVapidKey } };
 
-  const result = await apiFetch<{ publicKey: string }>("/staff/push/vapid-public-key");
+  const result = await fetchJson<{ publicKey: string }>("/staff/push/vapid-public-key");
   if (result.ok && result.data?.publicKey) cachedVapidKey = result.data.publicKey;
   return result;
 }
 
 export async function subscribePush(sub: PushSubscription): Promise<ApiResult<{ ok: true }>> {
-  const json = sub.toJSON() as any;
+  const json = sub.toJSON();
 
-  return apiFetch<{ ok: true }>("/staff/push/subscribe", {
+  return fetchJson<{ ok: true }>("/staff/push/subscribe", {
     method: "POST",
     body: JSON.stringify({ endpoint: json.endpoint, keys: json.keys }),
   });
@@ -130,7 +92,7 @@ export async function getPushState(): Promise<PushState> {
   const sub = reg ? await reg.pushManager.getSubscription().catch(() => null) : null;
   if (!sub) return { status: "off", platform };
 
-  const known = await apiFetch<{ ok: true; subscribed: boolean; count: number }>("/staff/push/me");
+  const known = await fetchJson<{ ok: true; subscribed: boolean; count: number }>("/staff/push/me");
   if (known.ok && !known.data.subscribed) {
     // The browser has a subscription the server lost (DB reset, endpoint
     // pruned…) — re-register it silently instead of showing "off".
@@ -205,10 +167,7 @@ export async function enablePush(): Promise<EnablePushResult> {
     }
 
     try {
-      sub = await reg.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(keyRes.data.publicKey),
-      });
+      sub = await subscribeOnce(reg, keyRes.data.publicKey);
     } catch (e: any) {
       return { ok: false, error: e?.message || "SUBSCRIBE_FAILED" };
     }
@@ -222,7 +181,7 @@ export async function enablePush(): Promise<EnablePushResult> {
 
 /** Ask the server to push a notification back to this staff member's devices. */
 export async function sendTestPush(): Promise<ApiResult<{ sent: number; failed: number; removed: number }>> {
-  return apiFetch<{ ok: true; sent: number; failed: number; removed: number }>("/staff/push/test-send", {
+  return fetchJson<{ ok: true; sent: number; failed: number; removed: number }>("/staff/push/test-send", {
     method: "POST",
     body: JSON.stringify({}),
   }).then((r) =>
@@ -230,6 +189,12 @@ export async function sendTestPush(): Promise<ApiResult<{ sent: number; failed: 
   );
 }
 
+/**
+ * Detach this device from the staff account on sign-out, so a shared phone
+ * stops receiving this account's alerts. The browser subscription itself is
+ * kept (as for guests): the next staff member to sign in simply re-binds it.
+ * Dropping it left a shared tablet without push until someone tapped «Включить».
+ */
 export async function unsubscribePushOnLogout(): Promise<void> {
   try {
     if (typeof window === "undefined" || !("serviceWorker" in navigator)) return;
@@ -240,40 +205,72 @@ export async function unsubscribePushOnLogout(): Promise<void> {
     if (!reg) return;
 
     const sub = await reg.pushManager.getSubscription();
-    if (!sub) return;
+    const endpoint = sub?.toJSON().endpoint;
+    if (!endpoint) return;
 
-    const endpoint = (sub.toJSON() as any).endpoint as string | undefined;
-    await sub.unsubscribe().catch(() => {});
-    if (endpoint) {
-      await apiFetch("/staff/push/unsubscribe", {
-        method: "POST",
-        body: JSON.stringify({ endpoint }),
-      }).catch(() => {});
-    }
+    await fetchJson("/staff/push/unsubscribe", {
+      method: "POST",
+      body: JSON.stringify({ endpoint }),
+    }).catch(() => {});
   } catch {
     // ignore — logout proceeds regardless
   }
 }
 
+// One pushManager.subscribe() at a time on this page (the launch re-bind and a
+// «Включить» tap can meet): a second caller gets the first one's result.
+let subscribing: Promise<PushSubscription> | null = null;
+
+function subscribeOnce(reg: ServiceWorkerRegistration, publicKey: string): Promise<PushSubscription> {
+  if (!subscribing) {
+    subscribing = reg.pushManager
+      .subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(publicKey) })
+      .finally(() => {
+        subscribing = null;
+      });
+  }
+  return subscribing;
+}
+
 /**
- * Re-attach the existing browser subscription to the current staff account.
+ * Re-attach this device's browser subscription to the current staff account.
  * Run on every dashboard launch: it repairs the common silent-failure cases
- * (shared phone, rotated subscription, server-side row pruned).
+ * (shared phone, rotated subscription, server-side row pruned). Pass the
+ * registration when the caller already has it (no second SW update check).
+ * One run at a time: a second call while one runs gets that run.
  */
-export async function rebindPushIfPossible(): Promise<void> {
+let rebinding: Promise<void> | null = null;
+
+export function rebindPushIfPossible(registration?: ServiceWorkerRegistration | null): Promise<void> {
+  if (!rebinding) {
+    rebinding = rebindPush(registration).finally(() => {
+      rebinding = null;
+    });
+  }
+  return rebinding;
+}
+
+async function rebindPush(registration?: ServiceWorkerRegistration | null): Promise<void> {
   try {
     if (typeof window === "undefined" || !("serviceWorker" in navigator)) return;
     if (isAppleMobile() && !isStandaloneMode()) return;
+    // Never asks for permission here: only a device that already allowed it.
     if (!hasPushApi() || Notification.permission !== "granted") return;
 
-    const reg = await ensureServiceWorker();
+    const reg = registration ?? (await ensureServiceWorker());
     if (!reg) return;
 
-    const sub = await reg.pushManager.getSubscription();
-    if (!sub) return;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      // Allowed, but this browser has no subscription (dropped by an older
+      // sign-out, or by the browser itself): subscribe again, silently.
+      const key = await getVapidKey();
+      if (!key.ok || !key.data?.publicKey) return;
+      sub = await subscribeOnce(reg, key.data.publicKey);
+    }
 
     await subscribePush(sub);
   } catch {
-    // ignore
+    // ignore — the «Включить» button stays as the manual way
   }
 }

@@ -2,6 +2,8 @@ type PaymentItemSnapshot = {
   orderItemId: string;
   menuItemId: number;
   name: string;
+  /** Czech name for the guest app; older snapshots don't have it. */
+  nameCs?: string | null;
   qty: number;
   unitPriceCzk: number;
   totalCzk: number;
@@ -35,6 +37,8 @@ export function parsePaymentItemsJson(value: unknown): PaymentItemSnapshot[] {
       orderItemId,
       menuItemId,
       name,
+      // Kept only when the snapshot has it (lines written before it existed don't).
+      ...("nameCs" in item ? { nameCs: typeof item.nameCs === "string" ? item.nameCs : null } : {}),
       qty,
       unitPriceCzk,
       totalCzk,
@@ -86,4 +90,44 @@ export function paidQtyByOrderItemId(
   }
 
   return map;
+}
+
+type PaymentLike = {
+  status: string;
+  createdAt: Date | string;
+  confirmedAt?: Date | string | null;
+  itemsJson?: unknown;
+  confirmation?: { itemsJson?: unknown; createdAt?: Date | string | null } | null;
+};
+
+/**
+ * The lines of a tab still owed, with how many of each: cancelled orders and
+ * orders settled by an old whole-bill payment are skipped, a free line (a side
+ * punched to a dish, 0 Kč) is never owed, and what confirmed bills already
+ * paid is taken off. The one rule behind the guest's bill, the waiter's bill
+ * and "is everything paid".
+ */
+export function unpaidLines<
+  O extends {
+    createdAt: Date | string;
+    status: string;
+    items: Array<{ id: string; qty: number; priceCzk: number }>;
+  },
+>(orders: O[], payments: PaymentLike[]): Array<{ order: O; item: O["items"][number]; qty: number }> {
+  const legacyCutoff = latestLegacyPaymentCutoff(payments);
+  const paidQtyMap = paidQtyByOrderItemId(payments);
+  const lines: Array<{ order: O; item: O["items"][number]; qty: number }> = [];
+
+  for (const order of orders) {
+    if (order.status === "CANCELLED") continue;
+    if (legacyCutoff && !(new Date(order.createdAt).getTime() > legacyCutoff)) continue;
+
+    for (const item of order.items) {
+      if (item.priceCzk <= 0) continue;
+      const qty = Math.max(item.qty - (paidQtyMap.get(item.id) ?? 0), 0);
+      if (qty > 0) lines.push({ order, item, qty });
+    }
+  }
+
+  return lines;
 }

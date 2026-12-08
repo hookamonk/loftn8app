@@ -185,27 +185,41 @@ self.addEventListener("notificationclick", (event) => {
     (async () => {
       const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
 
-      for (const client of clients) {
-        if ("focus" in client) {
-          await client.focus();
-          // `opened`: the person tapped an old notification — refresh the
-          // screen, don't play its sound again.
-          client.postMessage({ type: messageTypeFor(audience), payload: { ...data, ts: Date.now(), opened: true } });
-          if ("navigate" in client && url) {
-            try {
-              await client.navigate(url);
-            } catch {
-              // cross-origin or unsupported — focusing is enough
-            }
+      // A staff alert opens the staff app, a guest update the guest app: a
+      // guest tab is never turned into /staff (or the other way round). With
+      // no window of the right kind, a new one is opened.
+      const wantsStaff = audience === "staff";
+      const matching = clients.filter((client) => "focus" in client && isStaffWindow(client) === wantsStaff);
+      const client =
+        matching.find((c) => c.focused) || matching.find((c) => c.visibilityState === "visible") || matching[0];
+
+      if (client) {
+        await client.focus();
+        // `opened`: the person tapped an old notification — refresh the
+        // screen, don't play its sound again.
+        client.postMessage({ type: messageTypeFor(audience), payload: { ...data, ts: Date.now(), opened: true } });
+        if ("navigate" in client && url) {
+          try {
+            await client.navigate(url);
+          } catch {
+            // cross-origin or unsupported — focusing is enough
           }
-          return;
         }
+        return;
       }
 
       if (self.clients.openWindow) await self.clients.openWindow(url);
     })()
   );
 });
+
+function isStaffWindow(client) {
+  try {
+    return new URL(client.url).pathname.startsWith("/staff");
+  } catch {
+    return false;
+  }
+}
 
 /**
  * The browser may rotate a push subscription at any time (key rotation, storage

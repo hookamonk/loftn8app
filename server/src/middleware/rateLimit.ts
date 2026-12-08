@@ -3,13 +3,15 @@ import { HttpError } from "../utils/httpError";
 
 /**
  * Minimal in-memory fixed-window rate limiter (no external dependency).
- * Suitable for a single-instance deployment (Docker). Keyed by client IP +
+ * Suitable for a single-instance deployment. Keyed by client IP +
  * a per-route prefix. Protects auth/OTP endpoints from brute-force and spam.
  */
 
 type Bucket = { count: number; resetAt: number };
 
 const buckets = new Map<string, Bucket>();
+// Longest valid e-mail address; usernames are far shorter.
+const MAX_IDENTITY_LENGTH = 254;
 let sweepTimer: NodeJS.Timeout | null = null;
 
 function ensureSweep() {
@@ -44,9 +46,12 @@ export function rateLimit(opts: {
   ensureSweep();
 
   return (req, _res, next) => {
-    const identity = opts.key
+    // Capped: a key taken from the body (e-mail / username) could otherwise be
+    // a megabyte string kept in memory for the whole window.
+    const identity = (opts.key
       ? opts.key(req)
-      : req.ip || req.socket.remoteAddress || "unknown";
+      : req.ip || req.socket.remoteAddress || "unknown"
+    ).slice(0, MAX_IDENTITY_LENGTH);
 
     if (!identity) return next();
 

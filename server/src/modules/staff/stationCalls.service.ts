@@ -32,22 +32,35 @@ function stationOf(role: StaffRole): MenuSection {
   return stationSectionsOfRole(role)[0];
 }
 
+// Second key of the per-(venue, station) advisory lock below.
+const STATION_LOCK_KEY: Record<MenuSection, number> = { DISHES: 1, DRINKS: 2, HOOKAH: 3 };
+
 export async function callWaiter(ctx: { venueId: number; shiftId: string; staffId: string; role: StaffRole }) {
   const station = stationOf(ctx.role);
 
-  const last = await prisma.stationCall.findFirst({
-    where: { venueId: ctx.venueId, shiftId: ctx.shiftId, station },
-    orderBy: { createdAt: "desc" },
-    select: { id: true, createdAt: true, ackedAt: true },
-  });
-  if (last && !last.ackedAt && Date.now() - last.createdAt.getTime() < SAME_CALL_MS) {
-    return { id: last.id, repeated: false };
-  }
+  // "Is there a call from the last 10 s → else create one" under a lock on
+  // (venue, station): a double tap that reaches the server twice at once is
+  // still one call, never two.
+  const outcome = await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ctx.venueId}::int, ${STATION_LOCK_KEY[station]}::int)`;
 
-  const call = await prisma.stationCall.create({
-    data: { venueId: ctx.venueId, shiftId: ctx.shiftId, station, createdById: ctx.staffId },
-    select: { id: true },
+    const last = await tx.stationCall.findFirst({
+      where: { venueId: ctx.venueId, shiftId: ctx.shiftId, station },
+      orderBy: { createdAt: "desc" },
+      select: { id: true, createdAt: true, ackedAt: true },
+    });
+    if (last && !last.ackedAt && Date.now() - last.createdAt.getTime() < SAME_CALL_MS) {
+      return { same: true as const, id: last.id };
+    }
+
+    const created = await tx.stationCall.create({
+      data: { venueId: ctx.venueId, shiftId: ctx.shiftId, station, createdById: ctx.staffId },
+      select: { id: true },
+    });
+    return { same: false as const, id: created.id, repeated: !!last && !last.ackedAt };
   });
+  if (outcome.same) return { id: outcome.id, repeated: false };
+  const call = { id: outcome.id };
 
   const venue = await prisma.venue.findUnique({ where: { id: ctx.venueId }, select: { slug: true } });
   const { who, where } = CALLED_BY[station];
@@ -67,7 +80,7 @@ export async function callWaiter(ctx: { venueId: number; shiftId: string; staffI
     vibrate: [320, 140, 320, 140, 420],
   }).catch((e) => console.warn("push station call failed", e));
 
-  return { id: call.id, repeated: !!last && !last.ackedAt };
+  return { id: call.id, repeated: outcome.repeated };
 }
 
 /** What the station shows on its button: called and waiting / someone is coming. */

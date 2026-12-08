@@ -1,8 +1,8 @@
 "use client";
 
-import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { usePathname } from "next/navigation";
-import { api } from "@/lib/api";
+import { api, ApiError } from "@/lib/api";
 import { usePolling } from "@/lib/usePolling";
 import { useGuestEvents } from "@/lib/useGuestEvents";
 import { useSession } from "@/providers/session";
@@ -68,6 +68,8 @@ export type GuestFeedPayment = {
     unitPriceCzk: number;
     totalCzk: number;
     comment?: string;
+    /** Czech dish name, when the bill snapshot has it. */
+    nameCs?: string | null;
   }>;
   statusTitle: string;
   statusDescription: string;
@@ -82,7 +84,6 @@ export type GuestFeedOrderRequest = {
   statusTitle: string;
   statusDescription: string;
   statusTone: FeedTone;
-  items: Array<{ menuItemId: number; name: string; nameCs?: string | null; qty: number; priceCzk: number }>;
 };
 
 export type GuestFeedHistory = {
@@ -119,8 +120,6 @@ export type GuestFeed = {
   };
   closure: {
     billFullyPaid: boolean;
-    stayOptIn: boolean;
-    promptStay: boolean;
   };
   orderRequest: GuestFeedOrderRequest | null;
   orders: GuestFeedOrder[];
@@ -136,6 +135,19 @@ type GuestFeedState = {
 };
 
 const Ctx = createContext<GuestFeedState | null>(null);
+
+// The guest's visit is over (table closed, session gone): told by the server's
+// error code / status, never by its English message.
+const SESSION_END_CODES = new Set([
+  "NO_GUEST_SESSION",
+  "INVALID_GUEST_SESSION",
+  "SESSION_NOT_FOUND",
+  "SESSION_BRANCH_MISMATCH",
+]);
+
+function isSessionEnd(error: unknown) {
+  return error instanceof ApiError && (error.status === 401 || (error.code !== null && SESSION_END_CODES.has(error.code)));
+}
 
 // The menu needs the feed too: its "call the waiter" button shows the LIVE
 // state of the request (sent → waiter on the way), not a local timer.
@@ -156,11 +168,20 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
   const [feed, setFeed] = useState<GuestFeed | null>(null);
   const [loading, setLoading] = useState(false);
   const inFlightRef = useRef<Promise<void> | null>(null);
+  // Asked to refresh while a refresh runs: one more right after it, so the
+  // screen never stays on data read before the change.
+  const dirtyRef = useRef(false);
   // The last feed seen, to tell a paid visit from one closed for another reason.
   const feedRef = useRef<GuestFeed | null>(null);
-  feedRef.current = feed;
+  useEffect(() => {
+    feedRef.current = feed;
+  }, [feed]);
 
   const enabled = sessionReady && isGuestSurface(pathname);
+  const enabledRef = useRef(enabled);
+  useEffect(() => {
+    enabledRef.current = enabled;
+  }, [enabled]);
   const waitingForStaffOrder =
     enabled &&
     pathname === "/cart" &&
@@ -176,22 +197,9 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
   );
   const liveActivity = enabled && (hasActiveOrderRequest || hasActiveOrders || hasActiveCalls || hasPendingPayments);
 
-  const refresh = async (opts?: { silent?: boolean }) => {
-    if (!enabled) {
-      setFeed(null);
-      return;
-    }
-
-    if (inFlightRef.current) {
-      await inFlightRef.current;
-      return;
-    }
-
-    const silent = opts?.silent ?? false;
-
-    const run = (async () => {
-      if (!silent) setLoading(true);
-
+  /** One read of the feed. false: stop (the visit ended, or it failed). */
+  const fetchFeed = useCallback(
+    async (silent: boolean): Promise<boolean> => {
       try {
         const next = await api<{
           ok: true;
@@ -207,12 +215,15 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
           payments: GuestFeed["payments"];
         }>("/guest/feed");
 
+        // The guest left the table screens while it loaded: nothing to show.
+        if (!enabledRef.current) return false;
+
         const nextFeed: GuestFeed = {
           currentSessionId: next.currentSessionId,
           table: next.table,
           totals: next.totals,
           loyalty: next.loyalty,
-          closure: next.closure ?? { billFullyPaid: false, stayOptIn: false, promptStay: false },
+          closure: next.closure ?? { billFullyPaid: false },
           orderRequest: next.orderRequest,
           orders: next.orders,
           history: next.history,
@@ -220,15 +231,11 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
           payments: next.payments,
         };
 
+        feedRef.current = nextFeed;
         setFeed(nextFeed);
-      } catch (e: any) {
-        const message = String(e?.message ?? "");
-        const sessionExpired =
-          message.includes("Guest session is required") ||
-          message.includes("Invalid guest session token") ||
-          message.includes("Session not found or ended");
-
-        if (sessionExpired) {
+        return true;
+      } catch (e: unknown) {
+        if (isSessionEnd(e)) {
           // A visit only ends with a bill on it once that bill is paid.
           const last = feedRef.current;
           const paid = Boolean(
@@ -240,15 +247,50 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
         } else if (!silent) {
           setFeed(null);
         }
-      } finally {
-        if (!silent) setLoading(false);
-        inFlightRef.current = null;
+        return false;
       }
-    })();
+    },
+    [clearSession]
+  );
 
-    inFlightRef.current = run;
-    await run;
-  };
+  const refresh = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!enabledRef.current) {
+        setFeed(null);
+        return;
+      }
+
+      // Already reading: read once more right after it (the running read may
+      // have left before the change this refresh is for).
+      if (inFlightRef.current) {
+        dirtyRef.current = true;
+        await inFlightRef.current;
+        return;
+      }
+
+      const silent = opts?.silent ?? false;
+
+      const run = (async () => {
+        if (!silent) setLoading(true);
+        try {
+          let again = true;
+          while (again) {
+            dirtyRef.current = false;
+            const ok = await fetchFeed(silent);
+            again = ok && dirtyRef.current && enabledRef.current;
+          }
+        } finally {
+          dirtyRef.current = false;
+          if (!silent) setLoading(false);
+          inFlightRef.current = null;
+        }
+      })();
+
+      inFlightRef.current = run;
+      await run;
+    },
+    [fetchFeed]
+  );
 
   // SSE drives instant refreshes; polling is just a fallback for dropped
   // connections, so the intervals can be relaxed.
@@ -266,6 +308,23 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
     },
     { enabled }
   );
+
+  // A push for this guest arrived while the app is open (the service worker
+  // posts GUEST_PUSH): fresh feed at once, silently — the in-app notice comes
+  // from the feed itself.
+  useEffect(() => {
+    if (!enabled) return;
+    if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: unknown } | null;
+      if (!data || data.type !== "GUEST_PUSH") return;
+      void refresh({ silent: true });
+    };
+
+    navigator.serviceWorker.addEventListener("message", onMessage);
+    return () => navigator.serviceWorker.removeEventListener("message", onMessage);
+  }, [enabled, refresh]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -288,7 +347,7 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
     push({ kind: notice.kind, title: notice.title, message: notice.message }, 5000);
   });
 
-  const value = useMemo(() => ({ feed, loading, refresh }), [feed, loading]);
+  const value = useMemo(() => ({ feed, loading, refresh }), [feed, loading, refresh]);
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
 

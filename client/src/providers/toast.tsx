@@ -26,7 +26,8 @@ const Ctx = createContext<ToastCtx | null>(null);
 
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
-  const timersRef = useRef<number[]>([]);
+  // Only the auto-dismiss timers still pending (each one leaves when it fires).
+  const timersRef = useRef<Set<number>>(new Set());
 
   const push: ToastCtx["push"] = (t, ttlMs = 2400) => {
     const id = `${Date.now()}_${Math.random().toString(16).slice(2)}`;
@@ -34,13 +35,20 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     setItems((prev) => [...prev, toast]);
 
     const timer = window.setTimeout(() => {
+      timersRef.current.delete(timer);
       setItems((prev) => prev.filter((x) => x.id !== id));
     }, ttlMs);
-    timersRef.current.push(timer);
+    timersRef.current.add(timer);
   };
 
   // Clear any pending auto-dismiss timers if the provider ever unmounts.
-  useEffect(() => () => timersRef.current.forEach((t) => window.clearTimeout(t)), []);
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      timers.forEach((t) => window.clearTimeout(t));
+      timers.clear();
+    };
+  }, []);
 
   const value = useMemo(() => ({ push }), []);
 
@@ -56,7 +64,11 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     <Ctx.Provider value={value}>
       {children}
 
-      <div className="fixed bottom-28 left-0 right-0 z-[100] mx-auto flex max-w-md flex-col gap-2 px-4">
+      <div
+        role="status"
+        aria-live="polite"
+        className="fixed bottom-28 left-0 right-0 z-[100] mx-auto flex max-w-md flex-col gap-2 px-4"
+      >
         {items.map((t) => (
           <div
             key={t.id}

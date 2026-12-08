@@ -1,51 +1,73 @@
 import type { StaffSession, StaffRole } from "@/providers/staffSession";
 import type { MenuSection } from "@/types";
-import { ensureBackendWarm } from "@/lib/backendWarmup";
+import { ensureBackendWarm, markBackendWarm } from "@/lib/backendWarmup";
 import { getStaffVenueSlug } from "@/lib/venue";
 import { getStaffDeviceId } from "@/lib/staffDevice";
 import { markOwnAlerts } from "@/lib/staffOwnAlerts";
+import { RETRYABLE_STATUS, getRequestKey, retryDelay, sleep, withNoStoreQuery } from "@/lib/http";
 
 const API_BASE = "/api";
-const RETRYABLE_STATUS = new Set([502, 503, 504]);
 // Light lists the screens refresh all the time: a read that hangs (lost packet
 // on venue Wi-Fi) is cut off and retried, it must never freeze a screen until
 // the browser gives up on its own (~30 s+). Heavy reads (reports) have no limit.
-const LIST_TIMEOUT_MS = 6000;
+export const LIST_TIMEOUT_MS = 6000;
 const inFlightGetRequests = new Map<string, Promise<ApiResult<unknown>>>();
 
-function retryDelay(attempt: number) {
-  return Math.min(1200 * attempt, 4000);
-}
-
-function sleep(ms: number) {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
-}
-
-function requestKey(path: string, init?: RequestInit, venueSlug?: string) {
-  const headers = {
-    "Content-Type": "application/json",
-    ...(venueSlug ? { "X-Venue-Slug": venueSlug } : {}),
-    ...(init?.headers || {}),
-  };
-
-  return JSON.stringify({
-    path,
-    method: "GET",
-    headers: Object.entries(headers).sort(([left], [right]) => left.localeCompare(right)),
-  });
-}
-
-function withNoStoreQuery(path: string) {
-  const separator = path.includes("?") ? "&" : "?";
-  return `${path}${separator}__ts=${Date.now()}`;
-}
-
 type ApiOk<T> = { ok: true; data: T };
-type ApiErr = { ok: false; error: string; status: number };
+/** `code`: the server's stable error code (`SHIFT_NOT_OPEN`, …); `error`: its text. */
+type ApiErr = { ok: false; error: string; status: number; code?: string };
 export type ApiResult<T> = ApiOk<T> | ApiErr;
+
+/** No answer at all (offline, server down): staff screens show `error` as is. */
+export const NETWORK_ERR: ApiErr = {
+  ok: false,
+  error: "Нет связи с сервером. Проверьте интернет и попробуйте ещё раз.",
+  status: 0,
+  code: "NETWORK_ERROR",
+};
+
+/**
+ * Fired once when the staff login is gone (any staff endpoint but the login
+ * itself answers 401). StaffGuard listens and sends the device to the login.
+ */
+export const STAFF_UNAUTHORIZED_EVENT = "staff-unauthorized";
+let lastUnauthorizedAt = 0;
+
+export function notifyStaffUnauthorized() {
+  if (typeof window === "undefined") return;
+  const now = Date.now();
+  // Several screens polling at once all get the 401 together: one event.
+  if (now - lastUnauthorizedAt < 3000) return;
+  lastUnauthorizedAt = now;
+  window.dispatchEvent(new Event(STAFF_UNAUTHORIZED_EVENT));
+}
+
+/** No open shift: the screen shows empty lists, not an error. */
+export function isNoShift(r: ApiResult<unknown>) {
+  return !r.ok && r.status === 409 && (r.code === "SHIFT_NOT_OPEN" || !r.code);
+}
+
+/** The login is gone or belongs to another venue — sign this device out. */
+export function isStaffLoggedOut(r: ApiResult<unknown>) {
+  if (r.ok) return false;
+  return r.status === 401 || r.status === 403 || (r.status === 409 && r.code === "STAFF_BRANCH_MISMATCH");
+}
 
 export type AdminRange = "all" | "today" | "week" | "month";
 export type AdminVenueScope = "all" | "zizkov" | "garden" | "nekazanka";
+
+/** The venues in the admin console, in its order. */
+export const ADMIN_VENUES: Array<{ key: Exclude<AdminVenueScope, "all">; label: string }> = [
+  { key: "zizkov", label: "Žižkov" },
+  { key: "garden", label: "Garden" },
+  { key: "nekazanka", label: "Nekázanka" },
+];
+
+/** The same with «Все точки» first — for the screens that sum the venues. */
+export const ADMIN_VENUES_WITH_ALL: Array<{ key: AdminVenueScope; label: string }> = [
+  { key: "all", label: "Все точки" },
+  ...ADMIN_VENUES,
+];
 
 function withQuery(path: string, params?: Record<string, string | undefined>) {
   const sp = new URLSearchParams();
@@ -67,7 +89,7 @@ export type FetchOpts = {
   timeoutMs?: number;
 };
 
-async function fetchJson<T>(path: string, init?: RequestInit, opts?: FetchOpts): Promise<ApiResult<T>> {
+export async function fetchJson<T>(path: string, init?: RequestInit, opts?: FetchOpts): Promise<ApiResult<T>> {
   const method = String(init?.method ?? "GET").toUpperCase();
   const maxAttempts = method === "GET" ? 3 : 1;
   const venueSlug = typeof window !== "undefined" ? getStaffVenueSlug() : undefined;
@@ -81,7 +103,7 @@ async function fetchJson<T>(path: string, init?: RequestInit, opts?: FetchOpts):
   }
 
   if (method === "GET") {
-    const key = requestKey(path, init, venueSlug);
+    const key = getRequestKey(path, init?.headers, venueSlug);
     const existing = inFlightGetRequests.get(key) as Promise<ApiResult<T>> | undefined;
     if (existing) {
       return existing;
@@ -144,15 +166,19 @@ async function performFetchJson<T>(
 
       if (!res.ok) {
         const msg = (json && (json.message || json.error)) || `HTTP_${res.status}`;
+        const code = json && typeof json.error === "string" ? (json.error as string) : undefined;
 
         if (attempt < maxAttempts && RETRYABLE_STATUS.has(res.status)) {
           await sleep(retryDelay(attempt));
           continue;
         }
 
-        return { ok: false, error: msg, status: res.status };
+        if (res.status === 401 && !path.startsWith("/staff/auth/login")) notifyStaffUnauthorized();
+
+        return { ok: false, error: msg, status: res.status, ...(code ? { code } : {}) };
       }
 
+      markBackendWarm();
       return { ok: true, data: json as T };
     } catch {
       if (attempt < maxAttempts) {
@@ -160,13 +186,13 @@ async function performFetchJson<T>(
         await sleep(timeout?.signal.aborted ? 150 : retryDelay(attempt));
         continue;
       }
-      return { ok: false, error: "NETWORK_ERROR", status: 0 };
+      return NETWORK_ERR;
     } finally {
       if (timer !== null) window.clearTimeout(timer);
     }
   }
 
-  return { ok: false, error: "NETWORK_ERROR", status: 0 };
+  return NETWORK_ERR;
 }
 
 async function tryPaths<T>(paths: string[], init?: RequestInit, opts?: FetchOpts): Promise<ApiResult<T>> {
@@ -198,7 +224,7 @@ export async function staffLogin(
       venueName?: string;
       username: string;
     };
-  }>(["/staff/auth/login", "/staff/login"], {
+  }>(["/staff/auth/login"], {
     method: "POST",
     body: JSON.stringify({ username, password, venueSlug: venueSlug ?? getStaffVenueSlug() }),
   });
@@ -207,7 +233,7 @@ export async function staffLogin(
   return { ok: true, data: { staff: r.data.staff } };
 }
 
-export async function getStaffMe(): Promise<ApiResult<{ staff: StaffSession }>> {
+export async function getStaffMe(opts?: FetchOpts): Promise<ApiResult<{ staff: StaffSession }>> {
   const r = await tryPaths<{
     ok: true;
     staff:
@@ -220,9 +246,13 @@ export async function getStaffMe(): Promise<ApiResult<{ staff: StaffSession }>> 
           username: string;
         }
       | null;
-  }>(["/staff/auth/me"], {
-    method: "GET",
-  });
+  }>(
+    ["/staff/auth/me"],
+    {
+      method: "GET",
+    },
+    opts
+  );
 
   if (!r.ok) return r;
   if (!r.data.staff) return { ok: false, error: "STAFF_UNAUTH", status: 401 };
@@ -231,7 +261,7 @@ export async function getStaffMe(): Promise<ApiResult<{ staff: StaffSession }>> 
 }
 
 export async function staffLogout(): Promise<ApiResult<{ ok: true }>> {
-  return tryPaths<{ ok: true }>(["/staff/auth/logout", "/staff/logout"], {
+  return tryPaths<{ ok: true }>(["/staff/auth/logout"], {
     method: "POST",
   });
 }
@@ -314,7 +344,7 @@ export async function getStaffSummary(opts?: FetchOpts): Promise<ApiResult<Staff
     pendingPayments: number;
     alerts?: StaffOpenAlert[];
   }>(
-    ["/staff/dashboard/summary", "/staff/summary"],
+    ["/staff/dashboard/summary"],
     { method: "GET" },
     { timeoutMs: LIST_TIMEOUT_MS, ...opts }
   );
@@ -347,7 +377,6 @@ export type StaffOrderRequest = {
   createdAt: string;
   table: { id: number; code: string; label: string | null };
   session: { id: string; user: { id: string; name: string; phone: string | null } | null };
-  items?: Array<{ menuItemId: number; name: string; portion?: string | null; qty: number; priceCzk: number }>;
 };
 
 /**
@@ -357,22 +386,20 @@ export type StaffOrderRequest = {
 function withPortion<T extends { name: string; portion?: string | null }>(line: T): T {
   return line.portion ? { ...line, name: `${line.name} · ${line.portion}` } : line;
 }
-const requestWithPortions = (request: StaffOrderRequest): StaffOrderRequest =>
-  request.items ? { ...request, items: request.items.map(withPortion) } : request;
 
 export async function listOrderRequests(opts?: FetchOpts): Promise<ApiResult<{ requests: StaffOrderRequest[] }>> {
   return tryPaths<{ ok: true; requests: StaffOrderRequest[] }>(
     ["/staff/dashboard/order-requests"],
     { method: "GET" },
     { timeoutMs: LIST_TIMEOUT_MS, ...opts }
-  ).then((r) => (r.ok ? { ok: true, data: { requests: r.data.requests.map(requestWithPortions) } } : r));
+  );
 }
 
 export async function connectOrderRequest(id: string): Promise<ApiResult<{ request: StaffOrderRequest }>> {
   return tryPaths<{ ok: true; request: StaffOrderRequest }>(
     [`/staff/dashboard/order-requests/${id}/connect`],
     { method: "POST", body: JSON.stringify({}) }
-  ).then((r) => (r.ok ? { ok: true, data: { request: requestWithPortions(r.data.request) } } : r));
+  );
 }
 
 export async function dismissOrderRequest(id: string): Promise<ApiResult<{ ok: true }>> {
@@ -566,7 +593,7 @@ export type StaffCall = {
 
 export async function listCalls(status: CallStatus, opts?: FetchOpts): Promise<ApiResult<{ calls: StaffCall[] }>> {
   return tryPaths<{ ok: true; calls: StaffCall[] }>(
-    [`/staff/dashboard/calls?status=${status}`, `/staff/calls?status=${status}`],
+    [`/staff/dashboard/calls?status=${status}`],
     { method: "GET" },
     { timeoutMs: LIST_TIMEOUT_MS, ...opts }
   ).then((r) => (r.ok ? { ok: true, data: { calls: r.data.calls } } : r));
@@ -574,7 +601,7 @@ export async function listCalls(status: CallStatus, opts?: FetchOpts): Promise<A
 
 export async function updateCallStatus(id: string, status: CallStatus): Promise<ApiResult<{ ok: true }>> {
   return tryPaths<{ ok: true }>(
-    [`/staff/dashboard/calls/${id}/status`, `/staff/calls/${id}/status`],
+    [`/staff/dashboard/calls/${id}/status`],
     { method: "PATCH", body: JSON.stringify({ status }) }
   );
 }
@@ -849,16 +876,23 @@ export async function requestTablePayment(
   return r;
 }
 
-export async function confirmPayment(id: string): Promise<ApiResult<any>> {
+/**
+ * `expectedDueCzk`: the amount the screen showed. The server refuses with 409
+ * BILL_CHANGED when the bill is no longer that (changed since it was read).
+ */
+export async function confirmPayment(id: string, expectedDueCzk?: number): Promise<ApiResult<any>> {
   return tryPaths<any>(
-    [`/staff/dashboard/payments/${id}/confirm`, `/staff/payments/${id}/confirm`],
-    { method: "POST", body: JSON.stringify({}) }
+    [`/staff/dashboard/payments/${id}/confirm`],
+    {
+      method: "POST",
+      body: JSON.stringify(typeof expectedDueCzk === "number" ? { expectedDueCzk } : {}),
+    }
   );
 }
 
 export async function cancelPayment(id: string): Promise<ApiResult<any>> {
   return tryPaths<any>(
-    [`/staff/dashboard/payments/${id}/cancel`, `/staff/payments/${id}/cancel`],
+    [`/staff/dashboard/payments/${id}/cancel`],
     { method: "POST", body: JSON.stringify({}) }
   );
 }
@@ -968,8 +1002,6 @@ export type AdminVenueStat = {
   shortName: string;
   usersCount: number;
   revenueCzk: number;
-  ratingsCount: number;
-  avgOverall: number | null;
 };
 
 export type AdminSummary = {
@@ -981,14 +1013,9 @@ export type AdminSummary = {
   anonymousGuestSessionsCount: number;
   ordersCount: number;
   callsCount: number;
-  ratingsCount: number;
   paymentsCount: number;
   totalRevenueCzk: number;
   totalTipsCzk: number;
-  avgOverall: number | null;
-  avgFood: number | null;
-  avgDrinks: number | null;
-  avgHookah: number | null;
   byVenue: AdminVenueStat[];
 };
 

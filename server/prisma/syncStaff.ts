@@ -1,13 +1,16 @@
 /**
  * Create / update the staff logins of every venue from env — nothing else
- * (menu, tables and orders are not touched, unlike the full seed).
+ * (menu, tables and orders are not touched; the full seed is for a fresh
+ * development database only).
  *
  *   npm run staff:sync          (Render shell: npm run staff:sync:built)
  *
  * For each of Žižkov, Garden and Nekázanka: waiter, hookah, manager and the
  * three station iPads (kitchen, bar, hookah zone). Credentials come from
  * STAFF_<VENUE>_<ROLE>_USERNAME / _PASSWORD, e.g. STAFF_GARDEN_KITCHEN_PASSWORD.
- * In production a role without a password is skipped, never given a weak one.
+ * A role without a password is skipped, never given a weak one — except with
+ * NODE_ENV=development, where a NEW account gets `<username>_1234`. An
+ * existing account's password changes only through its env variable.
  */
 import "dotenv/config";
 import { PrismaClient } from "@prisma/client";
@@ -22,7 +25,9 @@ const VENUES = [
 ];
 
 async function main() {
-  const allowDefaultPasswords = process.env.NODE_ENV !== "production";
+  // `<username>_1234` only on a developer's machine (same rule as the seed):
+  // a shell where NODE_ENV is simply unset must not hand out weak passwords.
+  const allowDefaultPasswords = process.env.NODE_ENV === "development";
   let skipped = 0;
 
   for (const def of VENUES) {

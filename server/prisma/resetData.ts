@@ -1,19 +1,41 @@
 /**
- * Fresh-start data reset.
+ * Fresh-start data reset — LOCAL DATABASES ONLY.
  *
  * Wipes all runtime / user data (guest accounts, sessions, shifts, orders,
- * station tickets, calls, payments, loyalty, ratings, OTP codes, staff push
- * subscriptions) so the app behaves like brand new — WITHOUT touching
- * configuration that the app needs to run: venues, tables, menu
+ * station tickets, guest and station calls, payments, loyalty, ratings, OTP
+ * codes, push subscriptions) so the app behaves like brand new — WITHOUT
+ * touching configuration that the app needs to run: venues, tables, menu
  * categories/items and staff logins.
  *
- * No cascade deletes exist in the schema, so rows are removed children-first
- * inside a single transaction. If any FK ordering is wrong the whole thing
- * rolls back and nothing is changed.
+ * Refuses unless DATABASE_URL points at localhost / 127.0.0.1 AND the
+ * `--wipe-all-data` flag is given:
  *
- *   npm run prisma:reset
+ *   npm run prisma:reset -- --wipe-all-data
+ *
+ * Only two relations cascade (a sushi set's picks with their set line, guest
+ * push subscriptions with their account); everything else is removed
+ * children-first inside a single transaction. If any FK ordering is wrong the
+ * whole thing rolls back and nothing is changed.
  */
+import "dotenv/config";
 import { PrismaClient } from "@prisma/client";
+
+const LOCAL_HOSTS = ["localhost", "127.0.0.1"];
+
+function assertLocalWipeAllowed() {
+  if (!process.argv.includes("--wipe-all-data")) {
+    throw new Error("Refusing to wipe: add --wipe-all-data to confirm (npm run prisma:reset -- --wipe-all-data).");
+  }
+  let host = "";
+  try {
+    host = new URL(process.env.DATABASE_URL ?? "").hostname;
+  } catch {
+    // unparsable URL → refused below
+  }
+  if (!LOCAL_HOSTS.includes(host)) {
+    throw new Error(`Refusing to wipe: DATABASE_URL host is "${host || "unknown"}" — only localhost / 127.0.0.1 may be wiped.`);
+  }
+}
 
 const prisma = new PrismaClient();
 
@@ -28,6 +50,7 @@ async function counts() {
     loyalty,
     ratings,
     pushSubs,
+    stationCalls,
   ] = await Promise.all([
     prisma.user.count(),
     prisma.guestSession.count(),
@@ -38,11 +61,14 @@ async function counts() {
     prisma.loyaltyTransaction.count(),
     prisma.rating.count(),
     prisma.staffPushSubscription.count(),
+    prisma.stationCall.count(),
   ]);
-  return { users, sessions, shifts, orders, calls, payments, loyalty, ratings, pushSubs };
+  return { users, sessions, shifts, orders, calls, payments, loyalty, ratings, pushSubs, stationCalls };
 }
 
 async function main() {
+  assertLocalWipeAllowed();
+
   const before = await counts();
   console.log("→ before:", before);
 
@@ -56,7 +82,7 @@ async function main() {
   ]);
   console.log("→ keeping config:", { venues, tables, categories, items, staff });
 
-  // Children first → parents. No cascades in the schema, so order matters.
+  // Children first → parents (almost nothing cascades), so order matters.
   await prisma.$transaction([
     prisma.loyaltyAdjustment.deleteMany({}),
     prisma.loyaltyTransaction.deleteMany({}),
@@ -67,6 +93,7 @@ async function main() {
     prisma.stationTicket.deleteMany({}),
     prisma.order.deleteMany({}),
     prisma.staffCall.deleteMany({}),
+    prisma.stationCall.deleteMany({}),
     prisma.rating.deleteMany({}),
     prisma.shiftParticipant.deleteMany({}),
     prisma.guestSession.deleteMany({}),

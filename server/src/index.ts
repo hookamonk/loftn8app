@@ -2,7 +2,7 @@ import express from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
 import { env } from "./config/env";
-import { errorHandler } from "./middleware/errorHandler";
+import { errorHandler, notFoundHandler } from "./middleware/errorHandler";
 
 import { authRouter } from "./modules/auth/auth.routes";
 import { accountRouter } from "./modules/account/account.routes";
@@ -10,13 +10,12 @@ import { guestRouter } from "./modules/guest/guest.routes";
 import { menuRouter } from "./modules/menu/menu.routes";
 import { callsRouter } from "./modules/calls/calls.routes";
 import { paymentsRouter } from "./modules/payments/payments.routes";
-import { ratingsRouter } from "./modules/ratings/ratings.routes";
 import { staffRouter } from "./modules/staff/staff.router";
 import { startTicketReminders } from "./modules/staff/tickets.service";
 
 const app = express();
 
-// Behind Caddy/Vercel — trust the first proxy so req.ip reflects the real client
+// Behind the Vercel rewrite / Render proxy — trust the first proxy so req.ip reflects the real client
 // (needed for rate limiting and logging).
 app.set("trust proxy", 1);
 
@@ -28,14 +27,13 @@ const allowedOrigins = (env.FRONTEND_ORIGIN || "")
 // Allow *.vercel.app previews ONLY when explicitly opted in via env.
 // A blanket wildcard with credentials:true lets any vercel.app site send
 // authenticated requests with the user's cookies (CSRF-like) — so it's off by default.
-const allowVercelPreviews =
-  String(process.env.ALLOW_VERCEL_PREVIEWS ?? "").toLowerCase() === "true";
+const allowVercelPreviews = env.ALLOW_VERCEL_PREVIEWS;
 
 function isOriginAllowed(origin: string | undefined, hostHeader: string | undefined): boolean {
   if (!origin) return true; // non-browser / same-origin without Origin header
 
   // Same-origin: the request's Origin host matches the Host it was sent to
-  // (single-origin deploy behind Caddy — works for localhost and any prod domain/IP).
+  // (works for localhost and any prod domain/IP).
   try {
     if (hostHeader && new URL(origin).host === hostHeader) return true;
   } catch {
@@ -62,7 +60,7 @@ app.use((_req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: "1mb" }));
+app.use(express.json({ limit: "100kb" }));
 app.use(cookieParser());
 
 app.get("/health", (_req, res) => res.json({ ok: true }));
@@ -73,9 +71,9 @@ app.use("/guest", guestRouter);
 app.use("/menu", menuRouter);
 app.use("/calls", callsRouter);
 app.use("/payments", paymentsRouter);
-app.use("/ratings", ratingsRouter);
 app.use("/staff", staffRouter);
 
+app.use(notFoundHandler);
 app.use(errorHandler);
 
 app.listen(env.PORT, () => {

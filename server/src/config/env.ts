@@ -2,9 +2,11 @@ import "dotenv/config";
 import { z } from "zod";
 
 const EnvSchema = z.object({
+	// Safe by default: a deploy that forgets NODE_ENV still gets secure cookies
+	// and never exposes dev OTP codes. Local dev sets NODE_ENV=development.
 	NODE_ENV: z
 		.enum(["development", "test", "production"])
-		.default("development"),
+		.default("production"),
 	PORT: z.coerce.number().default(4000),
 	FRONTEND_ORIGIN: z.string().default("http://localhost:3000"),
 
@@ -20,16 +22,14 @@ const EnvSchema = z.object({
 		.int()
 		.positive()
 		.default(5),
-	// If the guest chose "stay & order more" but then places no new order, the
-	// session still auto-ends this many minutes after the last activity, so a
-	// guest who stayed and quietly left doesn't keep the table occupied forever.
-	GUEST_SESSION_STAY_GRACE_MINUTES: z.coerce
-		.number()
-		.int()
-		.positive()
-		.default(20),
 
-	COOKIE_DOMAIN: z.string().optional().or(z.literal("")).optional(),
+	COOKIE_DOMAIN: z.string().optional(),
+
+	// Allow *.vercel.app preview origins (CORS with credentials) — opt-in only.
+	ALLOW_VERCEL_PREVIEWS: z
+		.string()
+		.optional()
+		.transform((value) => String(value ?? "").trim().toLowerCase() === "true"),
 
 	SMTP_HOST: z.string().optional(),
 	SMTP_PORT: z.coerce.number().optional(),
@@ -66,4 +66,3 @@ const EnvSchema = z.object({
 });
 
 export const env = EnvSchema.parse(process.env);
-export type Env = typeof env;

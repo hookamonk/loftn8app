@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { api } from "@/lib/api";
 import type { MenuResponse, MenuCategory, MenuItem, MenuSection } from "@/types";
@@ -8,8 +8,9 @@ import { useToast } from "@/providers/toast";
 import { RequireTable } from "@/components/RequireTable";
 import { useAuth } from "@/providers/auth";
 import { useGuestFeed } from "@/providers/guestFeed";
-import { getVenueName } from "@/lib/venue";
+import { getVenueName, getVenueSlug } from "@/lib/venue";
 import { beginGuestPushOptIn, completeGuestPushOptIn } from "@/lib/guestPush";
+import { guestErrorText } from "@/lib/guestErrors";
 import { useI18n } from "@/providers/i18n";
 
 function Pill({
@@ -92,15 +93,16 @@ type CatGroup = {
 
 const MENU_CACHE_TTL_MS = 60 * 1000;
 
-function cacheKey(venueName: string) {
-  return `guest_menu_cache_v2:${venueName}`;
+// Keyed by the venue's slug — the same one the /menu request is made for.
+function cacheKey(venueSlug: string) {
+  return `guest_menu_cache_v3:${venueSlug}`;
 }
 
-function readCachedMenu(venueName: string) {
+function readCachedMenu(venueSlug: string) {
   if (typeof window === "undefined") return null;
 
   try {
-    const raw = window.sessionStorage.getItem(cacheKey(venueName));
+    const raw = window.sessionStorage.getItem(cacheKey(venueSlug));
     if (!raw) return null;
 
     const parsed = JSON.parse(raw) as { ts: number; data: MenuResponse };
@@ -113,12 +115,12 @@ function readCachedMenu(venueName: string) {
   }
 }
 
-function writeCachedMenu(venueName: string, data: MenuResponse) {
+function writeCachedMenu(venueSlug: string, data: MenuResponse) {
   if (typeof window === "undefined") return;
 
   try {
     window.sessionStorage.setItem(
-      cacheKey(venueName),
+      cacheKey(venueSlug),
       JSON.stringify({
         ts: Date.now(),
         data,
@@ -136,6 +138,7 @@ export default function Page() {
 function MenuPage() {
   const { isCz, ready, lang } = useI18n();
   const venueName = ready ? getVenueName() : "LOFT№8";
+  const venueSlug = ready ? getVenueSlug() : null;
 
   // Show Czech content when CZ is selected, fall back to the base (English) text.
   const tName = (it: { name: string; nameCs?: string | null }) => (isCz ? it.nameCs || it.name : it.name);
@@ -147,7 +150,12 @@ function MenuPage() {
   const [activeSection, setActiveSection] = useState<MenuSection>("DISHES");
   const [activeCatId, setActiveCatId] = useState<number | null>(null);
   const [q, setQ] = useState("");
-  const [err, setErr] = useState<string | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  // «Zkusit znovu» after a failed load (no cached copy): bumping it loads again.
+  const [reloadKey, setReloadKey] = useState(0);
+  // The first menu of a venue opens its first section; a later one (the fresh
+  // copy after the cached one) keeps what the guest has open, if it still exists.
+  const menuAppliedRef = useRef(false);
 
   // Single "call the waiter" action — the guest browses the menu and a waiter
   // comes to take the order in person.
@@ -180,6 +188,17 @@ function MenuPage() {
     const next = { ...m, categories: catsWithItems };
     setData(next);
 
+    if (menuAppliedRef.current) {
+      // Keep the open section / category; fall back only if it is gone (the
+      // category effect below then picks the section's first one).
+      setActiveSection((current) =>
+        catsWithItems.some((c) => c.section === current) ? current : firstSection(catsWithItems)
+      );
+      setActiveCatId((current) => (current !== null && catsWithItems.some((c) => c.id === current) ? current : null));
+      return;
+    }
+    menuAppliedRef.current = true;
+
     const sec = firstSection(catsWithItems);
     setActiveSection(sec);
 
@@ -187,8 +206,14 @@ function MenuPage() {
     setActiveCatId(firstCatInSec?.id ?? catsWithItems[0]?.id ?? null);
   };
 
+  // Loaded per venue only — switching the language never reloads it (and never
+  // throws the guest back to the first section).
   useEffect(() => {
-    const cached = readCachedMenu(venueName);
+    if (!venueSlug) return;
+    menuAppliedRef.current = false;
+    let cancelled = false;
+
+    const cached = readCachedMenu(venueSlug);
     if (cached) {
       applyMenu(cached);
     }
@@ -196,18 +221,19 @@ function MenuPage() {
     const load = async () => {
       try {
         const m = await api<MenuResponse>("/menu");
-        writeCachedMenu(venueName, m);
+        writeCachedMenu(venueSlug, m);
+        if (cancelled) return;
         applyMenu(m);
-      } catch (e: unknown) {
-        if (!cached) {
-          setErr(
-            e instanceof Error ? e.message : isCz ? "Menu se nepodařilo načíst" : "Failed to load menu"
-          );
-        }
+        setLoadFailed(false);
+      } catch {
+        if (!cached && !cancelled) setLoadFailed(true);
       }
     };
     void load();
-  }, [isCz, venueName]);
+    return () => {
+      cancelled = true;
+    };
+  }, [venueSlug, reloadKey]);
 
   const cats = useMemo(() => data?.categories ?? [], [data]);
 
@@ -328,12 +354,7 @@ function MenuPage() {
       push({
         kind: "error",
         title: isCz ? "Chyba" : "Error",
-        message:
-          e instanceof Error
-            ? e.message
-            : isCz
-              ? "Nepodařilo se přivolat obsluhu"
-              : "Failed to call the waiter",
+        message: guestErrorText(e, isCz),
       });
     } finally {
       setCalling(false);
@@ -373,9 +394,19 @@ function MenuPage() {
             />
           </div>
 
-          {err ? (
-            <div className="mt-3 rounded-2xl border border-red-400/25 bg-red-500/10 p-3 text-xs text-red-200">
-              {err}
+          {loadFailed ? (
+            <div className="mt-3 flex items-center justify-between gap-3 rounded-2xl border border-red-400/25 bg-red-500/10 p-3 text-xs text-red-200">
+              <span>{isCz ? "Menu se nepodařilo načíst." : "Failed to load menu."}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setLoadFailed(false);
+                  setReloadKey((key) => key + 1);
+                }}
+                className="shrink-0 font-semibold text-white underline underline-offset-4"
+              >
+                {isCz ? "Zkusit znovu" : "Try again"}
+              </button>
             </div>
           ) : null}
 

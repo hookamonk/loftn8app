@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
+  ADMIN_VENUES,
   adjustAdminGuestCashback,
   getAdminGuestCashback,
   type AdminCashbackVenue,
@@ -16,11 +17,8 @@ import { useToast } from "@/providers/toast";
  * every hand-made operation with who did it and why.
  */
 
-const VENUES: Array<{ key: AdminCashbackVenue; label: string }> = [
-  { key: "nekazanka", label: "Nekázanka" },
-  { key: "zizkov", label: "Žižkov" },
-  { key: "garden", label: "Garden" },
-];
+// Nekázanka first: it is the venue that uses the app.
+const VENUES = [...ADMIN_VENUES].sort((a, b) => Number(b.key === "nekazanka") - Number(a.key === "nekazanka"));
 
 const MAX_CZK = 100_000;
 

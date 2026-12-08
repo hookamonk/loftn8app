@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import {
+  ADMIN_VENUES,
   getAdminMenu,
   createAdminCategory,
   updateAdminCategory,
@@ -18,11 +19,7 @@ import {
 import { useStaffSession } from "@/providers/staffSession";
 import { useToast } from "@/providers/toast";
 
-const VENUES: Array<{ key: AdminMenuVenue; label: string }> = [
-  { key: "zizkov", label: "Žižkov" },
-  { key: "garden", label: "Garden" },
-  { key: "nekazanka", label: "Nekázanka" },
-];
+const VENUES = ADMIN_VENUES;
 
 const SECTIONS: Array<{ key: AdminMenuSection; label: string }> = [
   { key: "DISHES", label: "Кухня" },

@@ -108,7 +108,8 @@ export function TipPicker({
             pattern="[0-9]*"
             placeholder="0"
             autoFocus
-            disabled={disabled}
+            // Never disabled while the amount saves: iOS would close the keyboard
+            // mid-typing. The parent waits for the guest to stop typing anyway.
             onChange={(event) => onDraft(event.target.value)}
             className="h-full w-full bg-transparent text-sm text-white outline-none placeholder:text-white/30"
           />

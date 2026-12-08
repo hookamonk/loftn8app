@@ -13,6 +13,7 @@ import { sendGuestOtpEmail, isEmailConfigured, missingEmailSettings } from "../.
 import { rateLimit } from "../../middleware/rateLimit";
 import { socialProvidersConfig, verifyAppleIdToken, verifyGoogleCredential, type SocialIdentity } from "./socialAuth";
 import { emitStaffEvent } from "../staff/staffEvents";
+import { clearAuthCookie, setAuthCookie } from "../../utils/cookies";
 
 /**
  * Guest identity is an e-mail address and a password, or a Google / Apple
@@ -22,6 +23,7 @@ import { emitStaffEvent } from "../staff/staffEvents";
 export const authRouter = Router();
 
 const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_TTL_MINUTES = Math.round(OTP_TTL_MS / 60_000);
 const OTP_MAX_ATTEMPTS = 5;
 // Guests come back every few weeks; the session slides forward on every
 // visit (see /guest/me), so a regular is practically never signed out.
@@ -71,7 +73,8 @@ function assertEmailDeliverable() {
 // The address is also the thing worth protecting — one inbox, one account. A
 // separate, far higher IP ceiling still catches genuine abuse. It must stay
 // high: requests arrive through the site's proxy, so many guests (every venue)
-// can share one address.
+// can share one address. The IP ceiling runs first, so a flood of made-up
+// addresses is stopped before it can fill the per-e-mail table.
 // ---------------------------------------------------------------------------
 const emailKey = (req: Request) => normalizeEmail((req.body as { email?: unknown } | undefined)?.email) ?? "";
 
@@ -159,33 +162,6 @@ const ConfirmPasswordResetSchema = z.object({
   password: z.string().min(6).max(200),
 });
 
-// ---------------------------------------------------------------------------
-// Cookies
-// ---------------------------------------------------------------------------
-function setCookie(res: any, name: string, value: string, maxAgeSeconds: number) {
-  const isProd = env.NODE_ENV === "production";
-
-  res.cookie(name, value, {
-    httpOnly: true,
-    sameSite: isProd ? "none" : "lax",
-    secure: isProd,
-    domain: env.COOKIE_DOMAIN || undefined,
-    maxAge: maxAgeSeconds * 1000,
-    path: "/",
-  });
-}
-
-function clearCookie(res: any, name: string) {
-  const isProd = env.NODE_ENV === "production";
-
-  res.clearCookie(name, {
-    sameSite: isProd ? "none" : "lax",
-    secure: isProd,
-    domain: env.COOKIE_DOMAIN || undefined,
-    path: "/",
-  });
-}
-
 type PublicUser = {
   id: string;
   name: string;
@@ -212,7 +188,7 @@ function issueUserCookie(res: any, user: { id: string; role: string }) {
   const token = jwt.sign({ userId: user.id, role: user.role }, env.JWT_USER_SECRET, {
     expiresIn: USER_TOKEN_TTL_SEC,
   });
-  setCookie(res, "uid", token, USER_TOKEN_TTL_SEC);
+  setAuthCookie(res, "uid", token, USER_TOKEN_TTL_SEC);
 }
 
 /** Sign the guest in and attach the table session they already opened, if any. */
@@ -339,8 +315,8 @@ function isUniqueViolation(error: unknown) {
 // ---------------------------------------------------------------------------
 authRouter.post(
   "/guest/request-otp",
-  otpRequestByEmail,
   otpRequestByIp,
+  otpRequestByEmail,
   validate(RequestOtpSchema),
   asyncHandler(async (req, res) => {
     const body = req.body as z.infer<typeof RequestOtpSchema>;
@@ -362,7 +338,7 @@ authRouter.post(
       return res.json({ ok: true, expiresInSec, delivery: "none", devCode: code });
     }
 
-    await sendGuestOtpEmail({ to: email, guestName: name, code, purpose: "verification" });
+    await sendGuestOtpEmail({ to: email, guestName: name, code, purpose: "verification", ttlMinutes: OTP_TTL_MINUTES });
     res.json({ ok: true, expiresInSec, delivery: "email" });
   })
 );
@@ -372,8 +348,8 @@ authRouter.post(
 // ---------------------------------------------------------------------------
 authRouter.post(
   "/guest/verify-otp",
-  otpVerifyByEmail,
   otpVerifyByIp,
+  otpVerifyByEmail,
   validate(VerifyOtpSchema),
   asyncHandler(async (req, res) => {
     const body = req.body as z.infer<typeof VerifyOtpSchema>;
@@ -427,8 +403,8 @@ authRouter.post(
 // ---------------------------------------------------------------------------
 authRouter.post(
   "/guest/login-password",
-  passwordByEmail,
   passwordByIp,
+  passwordByEmail,
   validate(PasswordLoginSchema),
   asyncHandler(async (req, res) => {
     const body = req.body as z.infer<typeof PasswordLoginSchema>;
@@ -466,8 +442,8 @@ authRouter.post(
 // ---------------------------------------------------------------------------
 authRouter.post(
   "/guest/request-password-reset",
-  otpRequestByEmail,
   otpRequestByIp,
+  otpRequestByEmail,
   validate(RequestPasswordResetSchema),
   asyncHandler(async (req, res) => {
     const body = req.body as z.infer<typeof RequestPasswordResetSchema>;
@@ -485,15 +461,21 @@ authRouter.post(
       return res.json({ ok: true, expiresInSec, delivery: "none", devCode: code });
     }
 
-    await sendGuestOtpEmail({ to: email, guestName: user.name, code, purpose: "password-reset" });
+    await sendGuestOtpEmail({
+      to: email,
+      guestName: user.name,
+      code,
+      purpose: "password-reset",
+      ttlMinutes: OTP_TTL_MINUTES,
+    });
     res.json({ ok: true, expiresInSec, delivery: "email" });
   })
 );
 
 authRouter.post(
   "/guest/reset-password",
-  otpVerifyByEmail,
   otpVerifyByIp,
+  otpVerifyByEmail,
   validate(ConfirmPasswordResetSchema),
   asyncHandler(async (req, res) => {
     const body = req.body as z.infer<typeof ConfirmPasswordResetSchema>;
@@ -640,42 +622,46 @@ authRouter.get(
     const uid = (req.cookies?.uid as string | undefined) ?? undefined;
     if (!uid) return res.json({ authenticated: false });
 
+    // Only a bad / expired token means "signed out"; a database error is a
+    // real failure and goes to the error handler (not a silent sign-out).
+    let payload: { userId: string; iat?: number };
     try {
-      const payload = jwt.verify(uid, env.JWT_USER_SECRET) as { userId: string; iat?: number };
-      const user = await prisma.user.findUnique({
-        where: { id: payload.userId },
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          phone: true,
-          cardNumber: true,
-          role: true,
-          privacyAcceptedAt: true,
-        },
-      });
-      if (!user) return res.json({ authenticated: false });
-
-      // Slide the session forward (at most once a day), so a guest who keeps
-      // coming back is never signed out.
-      const ageSec = Math.floor(Date.now() / 1000) - (payload.iat ?? 0);
-      if (ageSec > USER_TOKEN_REFRESH_AFTER_SEC) issueUserCookie(res, user);
-
-      // Signed in and sitting at a table: make sure the table knows who it is.
-      await bindTableSession(req, user.id);
-
-      return res.json({ authenticated: true, user: serializeUser(user) });
+      payload = jwt.verify(uid, env.JWT_USER_SECRET) as { userId: string; iat?: number };
     } catch {
       return res.json({ authenticated: false });
     }
+
+    const user = await prisma.user.findUnique({
+      where: { id: payload.userId },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        phone: true,
+        cardNumber: true,
+        role: true,
+        privacyAcceptedAt: true,
+      },
+    });
+    if (!user) return res.json({ authenticated: false });
+
+    // Slide the session forward (at most once a day), so a guest who keeps
+    // coming back is never signed out.
+    const ageSec = Math.floor(Date.now() / 1000) - (payload.iat ?? 0);
+    if (ageSec > USER_TOKEN_REFRESH_AFTER_SEC) issueUserCookie(res, user);
+
+    // Signed in and sitting at a table: make sure the table knows who it is.
+    await bindTableSession(req, user.id);
+
+    return res.json({ authenticated: true, user: serializeUser(user) });
   })
 );
 
 authRouter.post(
   "/guest/logout",
   asyncHandler(async (_req, res) => {
-    clearCookie(res, "uid");
-    clearCookie(res, "gsid");
+    clearAuthCookie(res, "uid");
+    clearAuthCookie(res, "gsid");
     res.json({ ok: true });
   })
 );

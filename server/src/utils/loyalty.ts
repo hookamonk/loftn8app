@@ -1,5 +1,8 @@
 const PRAGUE_TZ = "Europe/Prague";
 
+/** Cashback a signed-in payer earns on what they paid (tips excluded). */
+export const CASHBACK_PERCENT = 10;
+
 type LoyaltyLike = {
   cashbackCzk: number;
   redeemedAmountCzk?: number | null;
@@ -12,6 +15,14 @@ export function nextPragueMidnight(from: Date) {
   const next = new Date(pragueNow);
   next.setHours(24, 0, 0, 0);
   return fromZonedDate(next, PRAGUE_TZ);
+}
+
+/** Midnight that started the current day in Prague (DST-safe). */
+export function startOfPragueDay(from: Date) {
+  const pragueNow = toZonedDate(from, PRAGUE_TZ);
+  const start = new Date(pragueNow);
+  start.setHours(0, 0, 0, 0);
+  return fromZonedDate(start, PRAGUE_TZ);
 }
 
 export function summarizeLoyalty(transactions: LoyaltyLike[], now = new Date()) {

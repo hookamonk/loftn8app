@@ -1,10 +1,10 @@
 import { prisma } from "../../db/prisma";
 import type { MenuSection, StaffRole } from "@prisma/client";
-import { isOrderRequestMessage } from "../orders/orderRequest";
-import { publicTableCode, publicVenueSlug } from "../../config/venues";
+import { publicVenueSlug } from "../../config/venues";
 import { emitStaffEvent } from "./staffEvents";
 import { isStationRole } from "./roles";
-import { sendWebPush, type WebPushSubscriptionRow } from "../push/webPushSender";
+import { isWebPushConfigured, sendWebPush, type WebPushSubscriptionRow } from "../push/webPushSender";
+import { toPublicTable } from "./tableView";
 import { staffCallMessage } from "../calls/hookahReasons";
 
 export type PushPayload = {
@@ -71,6 +71,9 @@ async function sendToSubscriptions(subs: WebPushSubscriptionRow[], payload: Push
 }
 
 export async function pushToStaff(staffId: string, payload: PushPayload) {
+  // No VAPID keys: pushes are off (SSE + polling still work) — not an error.
+  if (!isWebPushConfigured()) return { sent: 0, failed: 0, removed: 0 };
+
   const subs = await prisma.staffPushSubscription.findMany({
     where: { staffId },
     select: { id: true, endpoint: true, p256dh: true, auth: true },
@@ -88,6 +91,8 @@ export async function pushToVenueRoles(
   payload: PushPayload,
   opts?: { exceptDevice?: string | null }
 ) {
+  if (!isWebPushConfigured()) return { sent: 0, failed: 0, removed: 0 };
+
   const staff = await prisma.staffUser.findMany({
     where: { venueId, isActive: true, role: { in: roles } },
     select: { id: true },
@@ -116,7 +121,7 @@ export async function pushToVenueRoles(
  */
 export function callAlertKind(type: "WAITER" | "HOOKAH" | "BILL" | "HELP", message?: string | null) {
   // "Call the waiter" from the guest menu IS the request to order.
-  if (type === "WAITER" || isOrderRequestMessage(message)) return "ORDER_CREATED" as const;
+  if (type === "WAITER") return "ORDER_CREATED" as const;
   if (type === "HELP" && normalizeCallMessage(type, message)) return "GUEST_MESSAGE" as const;
   return "CALL_CREATED" as const;
 }
@@ -128,7 +133,7 @@ export async function notifyCallCreated(callId: string) {
       id: true,
       type: true,
       message: true,
-      table: { select: { venueId: true, code: true, venue: { select: { slug: true } } } },
+      table: { select: { venueId: true, code: true, label: true, venue: { select: { slug: true } } } },
     },
   });
   if (!call) {
@@ -137,10 +142,11 @@ export async function notifyCallCreated(callId: string) {
   }
 
   const venueId = call.table.venueId;
-  const tableCode = publicTableCode(call.table.code);
+  // «Стол 5», as on the staff screens — not the internal code «T5».
+  const tableCode = toPublicTable(call.table).code;
   const venueSlug = publicVenueSlug(call.table.venue.slug);
   // "Call the waiter" from the guest menu IS the request to order.
-  const isOrderRequest = call.type === "WAITER" || isOrderRequestMessage(call.message);
+  const isOrderRequest = call.type === "WAITER";
 
   const messagePreview = normalizeCallMessage(call.type, call.message);
   const isMessageOnly = call.type === "HELP" && !!messagePreview;
@@ -216,7 +222,7 @@ export async function notifyPaymentRequested(paymentRequestId: string, opts?: { 
       status: true,
       method: true,
       tableId: true,
-      table: { select: { venueId: true, code: true, venue: { select: { slug: true } } } },
+      table: { select: { venueId: true, code: true, label: true, venue: { select: { slug: true } } } },
     },
   });
   if (!pr) {
@@ -225,10 +231,11 @@ export async function notifyPaymentRequested(paymentRequestId: string, opts?: { 
   }
   if (pr.status !== "PENDING") return;
   const venueSlug = publicVenueSlug(pr.table.venue.slug);
+  const tableCode = toPublicTable(pr.table).code;
 
   emitStaffEvent(pr.table.venueId, {
     kind: "PAYMENT_REQUESTED",
-    tableCode: publicTableCode(pr.table.code),
+    tableCode,
     tag: `payment_pending:${pr.id}`,
     roles: ["WAITER", "MANAGER"],
     exceptDevice: opts?.exceptDevice,
@@ -237,12 +244,12 @@ export async function notifyPaymentRequested(paymentRequestId: string, opts?: { 
 
   await pushToVenueRoles(pr.table.venueId, ["WAITER", "MANAGER"], {
     title: "Запрос оплаты",
-    body: `${pr.method === "CARD" ? "Карта" : "Наличные"} • Стол ${publicTableCode(pr.table.code)}`,
+    body: `${pr.method === "CARD" ? "Карта" : "Наличные"} • Стол ${tableCode}`,
     url: `/staff/tables/${pr.tableId}`,
     tag: `payment_pending:${pr.id}`,
     ts: Date.now(),
     kind: "PAYMENT_REQUESTED",
-    tableCode: publicTableCode(pr.table.code),
+    tableCode,
     venueId: pr.table.venueId,
     venueSlug,
     vibrate: [280, 120, 280, 120, 460],
@@ -259,12 +266,12 @@ export async function notifyPaymentMethodChanged(paymentRequestId: string) {
       status: true,
       method: true,
       tableId: true,
-      table: { select: { venueId: true, code: true, venue: { select: { slug: true } } } },
+      table: { select: { venueId: true, code: true, label: true, venue: { select: { slug: true } } } },
     },
   });
   if (!pr || pr.status !== "PENDING") return;
 
-  const tableCode = publicTableCode(pr.table.code);
+  const tableCode = toPublicTable(pr.table).code;
   const venueSlug = publicVenueSlug(pr.table.venue.slug);
 
   emitStaffEvent(pr.table.venueId, {

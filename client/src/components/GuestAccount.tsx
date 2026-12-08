@@ -4,7 +4,8 @@ import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { api, errorText } from "@/lib/api";
 import { disableGuestPushOnLogout } from "@/lib/guestPush";
-import { getVenueName, getVenueSlug, resolveVenueSlug, setVenueSlug } from "@/lib/venue";
+import { getStoredVenueSlug, getVenueName, getVenueShortName, resolveVenueSlug, setVenueSlug } from "@/lib/venue";
+import { guestErrorText } from "@/lib/guestErrors";
 import { useAuth } from "@/providers/auth";
 import { useI18n } from "@/providers/i18n";
 import { useToast } from "@/providers/toast";
@@ -32,7 +33,7 @@ function formatCardNumber(value: string) {
   return (value.match(/.{1,3}/g) ?? [value]).join(" ");
 }
 
-function humanError(message: string, isCz: boolean) {
+function humanError(message: string, isCz: boolean, error?: unknown) {
   const raw = String(message || "");
   if (raw.includes("EMAIL_IN_USE"))
     return isCz ? "Tento e-mail už používá jiný účet." : "This email is already used by another account.";
@@ -47,7 +48,13 @@ function humanError(message: string, isCz: boolean) {
     return isCz ? "Aktuální heslo není správné." : "Current password is incorrect.";
   if (raw.includes("PASSWORD_TOO_SHORT"))
     return isCz ? "Heslo musí mít alespoň 6 znaků." : "Password must be at least 6 characters.";
-  return raw || (isCz ? "Něco se pokazilo." : "Something went wrong.");
+  // Everything else in the guest's language (never the server's English text).
+  return guestErrorText(error, isCz);
+}
+
+function methodText(method: "CARD" | "CASH", isCz: boolean) {
+  if (method === "CASH") return isCz ? "Hotově" : "Cash";
+  return isCz ? "Kartou" : "Card";
 }
 
 function Field({
@@ -56,22 +63,31 @@ function Field({
   onChange,
   type = "text",
   autoComplete,
+  readOnly,
 }: {
   label: string;
   value: string;
-  onChange: (value: string) => void;
+  onChange?: (value: string) => void;
   type?: string;
   autoComplete?: string;
+  /** Shown, not editable. */
+  readOnly?: boolean;
 }) {
   return (
-    <label className="block rounded-xl border border-white/10 bg-black/25 px-3.5 py-2 focus-within:border-white/25">
+    <label
+      className={[
+        "block rounded-xl border border-white/10 px-3.5 py-2",
+        readOnly ? "bg-transparent" : "bg-black/25 focus-within:border-white/25",
+      ].join(" ")}
+    >
       <div className="text-[10px] uppercase tracking-[0.14em] text-white/35">{label}</div>
       <input
         value={value}
         type={type}
         autoComplete={autoComplete}
-        onChange={(event) => onChange(event.target.value)}
-        className="mt-0.5 h-6 w-full bg-transparent text-sm text-white outline-none"
+        readOnly={readOnly}
+        onChange={readOnly ? undefined : (event) => onChange?.(event.target.value)}
+        className={`mt-0.5 h-6 w-full bg-transparent text-sm outline-none ${readOnly ? "text-white/55" : "text-white"}`}
       />
     </label>
   );
@@ -169,7 +185,8 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
   const [savingPassword, setSavingPassword] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
 
-  const [profileForm, setProfileForm] = useState({ name: "", phone: "", email: "" });
+  // The e-mail is the account's login: shown, never changed here.
+  const [profileForm, setProfileForm] = useState({ name: "", phone: "" });
   const [passwordForm, setPasswordForm] = useState({ current: "", next: "", repeat: "" });
 
   useEffect(() => {
@@ -192,7 +209,7 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
           push({
             kind: "error",
             title: isCz ? "Chyba" : "Error",
-            message: humanError(errorText(error), isCz),
+            message: humanError(errorText(error), isCz, error),
           });
         }
       } finally {
@@ -212,30 +229,54 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
     setProfileForm({
       name: overview.user.name,
       phone: overview.user.phone,
-      email: overview.user.email,
     });
   }, [overview]);
 
   // Кэшбэк копится и тратится ПО ТОЧКАМ, поэтому карта показывает баланс того
-  // филиала, в котором гость сейчас находится.
+  // филиала, в котором гость сейчас находится. Без выбранного филиала (кабинет
+  // вне стола) — тот, где у гостя есть кэшбэк по истории, а не «Žižkov» наугад.
   const venue = useMemo(() => {
-    const slug = getVenueSlug();
     const history = overview?.loyalty.history ?? [];
-    const here = history.filter((entry) => resolveVenueSlug(entry.venue.slug) === slug);
+    const balanceOf = (slug: string | null) => {
+      const here = history.filter((entry) => resolveVenueSlug(entry.venue.slug) === slug);
+      return {
+        availableCzk: here
+          .filter((entry) => entry.status === "available")
+          .reduce((sum, entry) => sum + entry.remainingCzk, 0),
+        pendingCzk: here
+          .filter((entry) => entry.status === "pending" || entry.status === "partial")
+          .reduce((sum, entry) => sum + entry.remainingCzk, 0),
+      };
+    };
+
+    const stored = getStoredVenueSlug();
+    if (stored) return { name: getVenueName(stored), ...balanceOf(stored), others: [] as string[] };
+
+    // Every venue the guest has cashback history in, the largest balance first.
+    const slugs = Array.from(
+      new Set(history.map((entry) => resolveVenueSlug(entry.venue.slug)).filter((slug): slug is NonNullable<typeof slug> => !!slug))
+    );
+    const venues = slugs
+      .map((slug) => ({ slug, ...balanceOf(slug) }))
+      .sort((a, b) => b.availableCzk + b.pendingCzk - (a.availableCzk + a.pendingCzk));
+    const main = venues[0];
+    if (!main) return { name: null, availableCzk: 0, pendingCzk: 0, others: [] as string[] };
 
     return {
-      name: getVenueName(),
-      availableCzk: here
-        .filter((entry) => entry.status === "available")
-        .reduce((sum, entry) => sum + entry.remainingCzk, 0),
-      pendingCzk: here
-        .filter((entry) => entry.status === "pending" || entry.status === "partial")
-        .reduce((sum, entry) => sum + entry.remainingCzk, 0),
+      name: getVenueName(main.slug),
+      availableCzk: main.availableCzk,
+      pendingCzk: main.pendingCzk,
+      // The other venues' cashback stays visible too (it is kept per venue).
+      others: venues
+        .slice(1)
+        .filter((other) => other.availableCzk > 0)
+        .map((other) => `${getVenueShortName(other.slug)} ${other.availableCzk} Kč`),
     };
   }, [overview]);
 
-  const canSaveProfile =
-    !savingProfile && profileForm.name.trim().length > 0 && profileForm.email.trim().length >= 3;
+  // "" for an account without an address (Google / Apple with a hidden mail).
+  const accountEmail = overview?.user.email ?? "";
+  const canSaveProfile = !savingProfile && profileForm.name.trim().length > 0;
 
   const passwordsMatch = passwordForm.next.length > 0 && passwordForm.next === passwordForm.repeat;
   const canSavePassword =
@@ -247,6 +288,8 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
     try {
       const result = await api<{ ok: true; user: AccountOverviewResponse["user"] }>("/account/me", {
         method: "PATCH",
+        // Name and phone only: the e-mail can't be edited here, and the server
+        // keeps it as it is when none is sent.
         body: JSON.stringify(profileForm),
       });
       setOverview((current) => (current ? { ...current, user: result.user } : current));
@@ -261,7 +304,7 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
       push({
         kind: "error",
         title: isCz ? "Chyba" : "Error",
-        message: humanError(errorText(error), isCz),
+        message: humanError(errorText(error), isCz, error),
       });
     } finally {
       setSavingProfile(false);
@@ -287,7 +330,7 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
       push({
         kind: "error",
         title: isCz ? "Chyba" : "Error",
-        message: humanError(errorText(error), isCz),
+        message: humanError(errorText(error), isCz, error),
       });
     } finally {
       setSavingPassword(false);
@@ -346,7 +389,7 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
         </div>
 
         <div className="relative mt-3 text-[10px] uppercase tracking-[0.16em] text-white/35">
-          Cashback · {venue.name}
+          {venue.name ? `Cashback · ${venue.name}` : "Cashback"}
         </div>
 
         <div className="relative mt-1 flex items-end gap-1.5">
@@ -358,6 +401,10 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
             </div>
           ) : null}
         </div>
+
+        {venue.others.length ? (
+          <div className="relative mt-1.5 text-[10px] text-gold/60">{venue.others.join(" · ")}</div>
+        ) : null}
 
         <div className="relative mt-3.5 flex items-center justify-between gap-3 border-t border-white/8 pt-3">
           <div className="min-w-0">
@@ -417,13 +464,7 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
             autoComplete="tel"
             onChange={(value) => setProfileForm((current) => ({ ...current, phone: value }))}
           />
-          <Field
-            label="Email"
-            value={profileForm.email}
-            type="email"
-            autoComplete="email"
-            onChange={(value) => setProfileForm((current) => ({ ...current, email: value }))}
-          />
+          {accountEmail ? <Field label="E-mail" value={accountEmail} type="email" readOnly /> : null}
 
           <button type="button" disabled={!canSaveProfile} onClick={() => void saveProfile()} className={btnPrimary}>
             {savingProfile ? (isCz ? "Ukládám…" : "Saving…") : isCz ? "Uložit" : "Save"}
@@ -515,7 +556,7 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
                         })}
                       </div>
                       <div className="mt-0.5 truncate text-[11px] text-white/40">
-                        {receipt.venue.name} · {receipt.methodLabel}
+                        {receipt.venue.name} · {methodText(receipt.method, isCz)}
                       </div>
                     </div>
                     <div className="shrink-0 text-sm font-semibold text-white">{receipt.amountCzk} Kč</div>
@@ -526,7 +567,7 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
                       {receipt.items.map((item) => (
                         <div key={item.key} className="flex justify-between gap-3 text-xs text-white/65">
                           <span className="min-w-0 truncate">
-                            {item.name} × {item.qty}
+                            {(isCz && item.nameCs) || item.name} × {item.qty}
                           </span>
                           <span className="shrink-0">{item.totalCzk} Kč</span>
                         </div>
