@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { enablePush, getPushState, sendTestPush, type PushState } from "@/lib/staffPush";
-import { armAudio } from "@/lib/staffAlerts";
+import { primeAlerts } from "@/lib/staffAlerts";
 import { useToast } from "@/providers/toast";
 
 /**
@@ -94,19 +94,25 @@ export function NotificationSetup() {
     setState(await getPushState());
   }, []);
 
+  // At once and on every return to the app: it may have just been installed
+  // on the home screen, or the permission changed in the settings.
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
-
-  // Перепроверяем при возврате в приложение: пользователь мог только что
-  // установить его на «Домой» или поменять разрешение в настройках.
-  useEffect(() => {
-    const onVisible = () => {
-      if (document.visibilityState === "visible") void refresh();
+    let alive = true;
+    const check = () => {
+      void getPushState().then((next) => {
+        if (alive) setState(next);
+      });
     };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") check();
+    };
+    check();
     document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
-  }, [refresh]);
+    return () => {
+      alive = false;
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, []);
 
   const onEnable = async () => {
     setBusy(true);
@@ -115,7 +121,7 @@ export function NotificationSetup() {
     await refresh();
 
     if (result.ok) {
-      await armAudio();
+      await primeAlerts();
       push({ kind: "success", title: "Уведомления включены" });
       return;
     }

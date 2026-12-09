@@ -4,13 +4,14 @@ import { Suspense, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useI18n } from "@/providers/i18n";
 import { useAuth } from "@/providers/auth";
-import { consumeVisitEnded, type VisitEnded } from "@/lib/guestFlow";
+import { consumeVisitEnded, tableEntryHref, type VisitEnded } from "@/lib/guestFlow";
+import { resolveVenueSlug } from "@/lib/venue";
 
 function HomeContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { isCz } = useI18n();
-  const { me } = useAuth();
+  const { me, loading } = useAuth();
   // Just closed (bill paid): thank the guest; ordering more = scan again.
   const [visitEnded, setVisitEnded] = useState<VisitEnded | null>(null);
 
@@ -22,13 +23,21 @@ function HomeContent() {
     return () => window.clearTimeout(timer);
   }, []);
 
-  // QR links of the form `…/?table=5` go straight to the table entry.
+  // QR links of the form `…/?table=5` go straight to the table entry, with
+  // their venue (`v`) and `guest=1` passed on.
   useEffect(() => {
     const table = (searchParams.get("table") ?? "").trim();
-    if (table) router.replace(`/t/${encodeURIComponent(table)}`);
+    if (!table) return;
+    const venue = resolveVenueSlug(searchParams.get("v"));
+    const guest = searchParams.get("guest") === "1";
+    router.replace(
+      venue ? tableEntryHref(table, venue, guest) : `/t/${encodeURIComponent(table)}${guest ? "?guest=1" : ""}`
+    );
   }, [router, searchParams]);
 
   const authenticated = Boolean(me?.authenticated);
+  const accountButton =
+    "mt-5 inline-flex h-11 w-full items-center justify-center rounded-2xl border border-white/15 bg-white/10 px-6 text-sm font-semibold text-white transition hover:bg-white/15";
 
   return (
     <main className="min-h-screen w-full bg-[#050508] text-white">
@@ -64,12 +73,13 @@ function HomeContent() {
           </div>
 
           {authenticated ? (
-            <button
-              type="button"
-              onClick={() => router.push("/cabinet")}
-              className="mt-5 inline-flex h-11 w-full items-center justify-center rounded-2xl border border-white/15 bg-white/10 px-6 text-sm font-semibold text-white transition hover:bg-white/15"
-            >
+            <button type="button" onClick={() => router.push("/cabinet")} className={accountButton}>
               {isCz ? "Můj účet a bonusy" : "My account & bonuses"}
+            </button>
+          ) : !loading ? (
+            // The installed app opens here: the only way in to the account (and push on iPhone).
+            <button type="button" onClick={() => router.push("/auth?next=/cabinet")} className={accountButton}>
+              {isCz ? "Přihlášení / Registrace" : "Sign in / Register"}
             </button>
           ) : null}
         </div>

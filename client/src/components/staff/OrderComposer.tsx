@@ -1,15 +1,17 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError } from "@/lib/api";
-import { createTableOrder } from "@/lib/staffApi";
+import { api } from "@/lib/api";
+import { createTableOrder, isNoAnswer, newDraftId } from "@/lib/staffApi";
 import { getStaffVenueSlug } from "@/lib/venue";
 import { useStaffSession } from "@/providers/staffSession";
 import { useToast } from "@/providers/toast";
-import { useEscapeToClose } from "@/lib/useModalA11y";
+import { useEscapeToClose, useScrollLock } from "@/lib/useModalA11y";
 import { orderSectionsForRole } from "@/lib/staffRoles";
 import { portionOf } from "@/lib/portion";
 import { fitsSet, setPickKind } from "@/lib/setPicks";
+import { buildSearchIndex, parseSearch, searchMenu } from "@/lib/menuSearch";
+import { useVisibleViewport } from "@/lib/useVisibleViewport";
 import type { MenuCategory, MenuItem, MenuResponse, MenuSection } from "@/types";
 
 /**
@@ -20,8 +22,13 @@ import type { MenuCategory, MenuItem, MenuResponse, MenuSection } from "@/types"
  * Built for speed: the first category is open right away, the others are one
  * tap away in the row above; dishes are compact tiles two per row, one tap on
  * a tile adds it (a «−» appears on it) and opens its comment field right in the
- * tile (for a hookah: flavour and strength). Search shows tiles from every
- * section. The order sits in one line at the bottom — tap it for the list.
+ * tile (for a hookah: flavour and strength). The order sits in one line at the
+ * bottom — tap it for the list.
+ *
+ * Search finds a dish in every section by its English, Czech or Russian name
+ * (lib/menuSearch). Enter adds the first hit and clears the field, the keyboard
+ * stays up: «2 кол» ↵ «мохито» ↵. The bottom bar rides right above the keyboard,
+ * so «Отправить заказ» is always one tap away.
  *
  * On save every line goes straight to its station: food → kitchen, drinks and
  * hookahs → bar. Two dishes or more for the kitchen: the waiter says how they
@@ -32,6 +39,9 @@ import type { MenuCategory, MenuItem, MenuResponse, MenuSection } from "@/types"
  */
 
 type DraftPick = { menuItemId: number; name: string; qty: number; comment: string };
+
+// The server takes at most this many of one dish in one line.
+const MAX_LINE_QTY = 999;
 
 type DraftItem = {
   /** A dish: one line per dish ("d12"). A sushi set: every set its own line. */
@@ -51,6 +61,8 @@ type Picking = {
   set: MenuItem;
   candidates: MenuItem[];
   editKey: string | null;
+  /** New sets: how many go in with these sushi («2 сет» → two). */
+  count: number;
   chosen: Record<number, number>;
   /** A comment to one sushi of the set («без огурца»). */
   pickComments: Record<number, string>;
@@ -110,16 +122,20 @@ function ItemTile({
   item,
   qty,
   hint,
+  next,
   priceCzk,
   comment,
   commentPlaceholder,
   onComment,
   onAdd,
   onMinus,
+  full = false,
 }: {
   item: MenuItem;
   qty: number;
   hint?: string | null;
+  /** The first search hit: what Enter adds («↵ 2 шт.»). */
+  next?: string | null;
   /** The price shown on the tile (a sushi picked for a set: 0 Kč). */
   priceCzk?: number;
   /** Once added, the comment field sits right in the tile — tap and type. */
@@ -128,6 +144,8 @@ function ItemTile({
   onComment?: (comment: string) => void;
   onAdd: () => void;
   onMinus: () => void;
+  /** The line is at the most the server takes: «+» is off. */
+  full?: boolean;
 }) {
   const portion = portionOf(item.description);
   return (
@@ -144,9 +162,14 @@ function ItemTile({
         onClick={onAdd}
         className="absolute inset-0 rounded-lg active:bg-white/[0.07]"
       />
-      {hint ? (
-        <div className="pointer-events-none truncate text-[8.5px] font-semibold uppercase tracking-wide text-white/35">
-          {hint}
+      {hint || next ? (
+        <div className="pointer-events-none flex items-center gap-1">
+          <span className="min-w-0 flex-1 truncate text-[8.5px] font-semibold uppercase tracking-wide text-white/35">
+            {hint}
+          </span>
+          {next ? (
+            <span className="shrink-0 rounded bg-white px-1 text-[9px] font-bold leading-[13px] text-black">{next}</span>
+          ) : null}
         </div>
       ) : null}
       <div className="pointer-events-none line-clamp-3 text-[11px] font-semibold leading-[13px] text-white">
@@ -174,7 +197,8 @@ function ItemTile({
               type="button"
               aria-label={`Ещё: ${item.name}`}
               onClick={onAdd}
-              className="grid h-6 w-7 place-items-center text-[15px] leading-none text-white active:bg-white/20"
+              disabled={full}
+              className="grid h-6 w-7 place-items-center text-[15px] leading-none text-white active:bg-white/20 disabled:opacity-40"
             >
               +
             </button>
@@ -206,7 +230,13 @@ function SmallQty({ qty, onMinus, onPlus }: { qty: number; onMinus: () => void; 
         −
       </button>
       <span className="w-6 text-center text-[13px] font-semibold text-white">{qty}</span>
-      <button type="button" aria-label="Добавить" onClick={onPlus} className="grid h-8 w-8 place-items-center text-base text-white active:bg-white/10">
+      <button
+        type="button"
+        aria-label="Добавить"
+        onClick={onPlus}
+        disabled={qty >= MAX_LINE_QTY}
+        className="grid h-8 w-8 place-items-center text-base text-white active:bg-white/10 disabled:opacity-40"
+      >
         +
       </button>
     </div>
@@ -218,15 +248,14 @@ export function OrderComposer({
   tableId,
   tableCode,
   sessionId,
-  requestId,
   onClose,
   onSaved,
 }: {
   open: boolean;
   tableId: number;
   tableCode: string;
+  /** The table's current session (read at the send, never kept from the opening). */
   sessionId: string;
-  requestId?: string;
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -237,6 +266,7 @@ export function OrderComposer({
   useEscapeToClose(open && !listOpen && !picking, onClose);
   useEscapeToClose(open && listOpen && !picking, () => setListOpen(false));
   useEscapeToClose(open && !!picking, () => setPicking(null));
+  useScrollLock(open);
   const setSeq = useRef(0);
 
   const [menu, setMenu] = useState<MenuResponse | null>(null);
@@ -247,13 +277,23 @@ export function OrderComposer({
   // The comment to the whole order: on top of the kitchen / bar card.
   const [orderComment, setOrderComment] = useState("");
   const [loading, setLoading] = useState(false);
+  // The menu didn't load and nothing is cached: say so, with «Повторить».
+  const [menuFailed, setMenuFailed] = useState(false);
+  // Bumped by «Повторить»: loads the menu again.
+  const [menuAttempt, setMenuAttempt] = useState(0);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
+  // One per opening of the sheet: a resend of the same order after a lost
+  // answer is recognised by the server and never becomes a second order.
+  const draftId = useRef("");
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const visible = useVisibleViewport(open);
+  const keyboard = visible?.keyboard ? visible : null;
 
   // Fresh draft every time the sheet opens.
   useEffect(() => {
     if (!open) return;
+    draftId.current = newDraftId();
     setItems([]);
     setSearch("");
     setOrderComment("");
@@ -280,16 +320,15 @@ export function OrderComposer({
       // ignore cache read errors
     }
 
+    let alive = true;
     const load = async () => {
       if (!hadCache) setLoading(true);
+      setMenuFailed(false);
       try {
-        // The staff menu also has what guests never see (a side punched to a
-        // dish, a rental). A server that doesn't have it yet → the guest menu.
-        const headers = { "X-Venue-Slug": venueSlug };
-        const next = await api<MenuResponse>("/staff/dashboard/menu", { headers }).catch((e: unknown) => {
-          if (e instanceof ApiError && e.status === 404) return api<MenuResponse>("/menu", { headers });
-          throw e;
-        });
+        // The staff menu: it also has what guests never see (a side punched
+        // to a dish, a rental).
+        const next = await api<MenuResponse>("/staff/dashboard/menu", { headers: { "X-Venue-Slug": venueSlug } });
+        if (!alive) return;
         setMenu(next);
         try {
           sessionStorage.setItem(cacheKey, JSON.stringify(next));
@@ -297,14 +336,18 @@ export function OrderComposer({
           // ignore cache write errors
         }
       } catch {
-        // keep whatever we already have on screen
+        // Keep whatever is already on screen; with nothing, say so.
+        if (alive && !hadCache) setMenuFailed(true);
       } finally {
-        setLoading(false);
+        if (alive) setLoading(false);
       }
     };
 
     void load();
-  }, [open, staff]);
+    return () => {
+      alive = false;
+    };
+  }, [open, staff, menuAttempt]);
 
   // A hookah master may only add hookah; a waiter only food and drinks.
   const categories = useMemo<MenuCategory[]>(() => {
@@ -334,24 +377,29 @@ export function OrderComposer({
   }, [sectionCats, catId]);
 
   const activeCat = sectionCats.find((c) => c.id === catId) ?? sectionCats[0] ?? null;
-  const query = search.trim().toLowerCase();
 
-  const searchResults = useMemo(() => {
-    if (!query) return [];
-    return categories.flatMap((c) =>
-      c.items
-        .filter((i) =>
-          // Czech names too: «česnek», «vejce» find what the kitchen calls them.
-          `${i.name} ${i.nameCs ?? ""} ${i.description ?? ""} ${c.name}`.toLowerCase().includes(query)
-        )
-        .map((i) => ({ item: i, hint: splitCatName(c.name).sub ?? splitCatName(c.name).group }))
-    );
-  }, [categories, query]);
+  const searchIndex = useMemo(
+    () =>
+      buildSearchIndex(
+        categories.flatMap((c) => {
+          const { group, sub } = splitCatName(c.name);
+          return c.items.map((item) => ({
+            item: { item, hint: sub ?? group },
+            names: [item.name, item.nameCs, item.nameRu],
+            extra: [c.name, item.description],
+          }));
+        })
+      ),
+    [categories]
+  );
+  const searching = search.trim().length > 0;
+  const { qty: searchQty, text: searchText } = parseSearch(search);
+  const searchResults = useMemo(() => (searchText ? searchMenu(searchIndex, searchText) : []), [searchIndex, searchText]);
 
   // Every new list starts at the top.
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: 0 });
-  }, [section, catId, query]);
+  }, [section, catId, searchText]);
 
   // How many of each dish are in the order (several sets of one kind add up).
   const qtyById = useMemo(() => {
@@ -392,24 +440,32 @@ export function OrderComposer({
   const askServeMode = kitchenLines >= 2;
   const totalCzk = items.reduce((sum, i) => sum + i.priceCzk * i.qty, 0);
 
+  // Every change of the draft goes through here: while it is being sent the
+  // draft is frozen, so nothing added at that moment is silently left out.
+  const change = (update: (current: DraftItem[]) => DraftItem[]) => {
+    if (!savingRef.current) setItems(update);
+  };
+
   useEffect(() => {
     if (listOpen && items.length === 0) setListOpen(false);
   }, [listOpen, items.length]);
 
-  const add = (item: MenuItem) => {
+  /** True when it opened the sushi window instead of adding. */
+  const add = (item: MenuItem, count = 1) => {
+    if (savingRef.current) return false;
     tapFeedback();
     // A sushi set first asks which sushi go into it.
     const candidates = setCandidates(item);
     if (candidates.length) {
-      setPicking({ set: item, candidates, editKey: null, chosen: {}, pickComments: {}, comment: "" });
-      return;
+      setPicking({ set: item, candidates, editKey: null, count, chosen: {}, pickComments: {}, comment: "" });
+      return true;
     }
     const key = dishKey(item.id);
-    setItems((current) => {
+    change((current) => {
       const index = current.findIndex((entry) => entry.key === key);
       if (index >= 0) {
         const next = [...current];
-        next[index] = { ...next[index], qty: next[index].qty + 1 };
+        next[index] = { ...next[index], qty: Math.min(MAX_LINE_QTY, next[index].qty + count) };
         return next;
       }
       return [
@@ -420,25 +476,33 @@ export function OrderComposer({
           name: item.name,
           portion: portionOf(item.description),
           priceCzk: item.priceCzk,
-          qty: 1,
+          qty: count,
           comment: "",
         },
       ];
     });
+    return false;
+  };
+
+  /** Enter in the search: the first hit (× the number typed before it), then a clean field. */
+  const addFirstHit = (input: HTMLInputElement) => {
+    const first = searchResults[0];
+    if (!first) return;
+    // The sushi window needs the screen: the keyboard goes down.
+    if (add(first.item, searchQty)) input.blur();
+    setSearch("");
   };
 
   const setLineComment = (key: string, comment: string) =>
-    setItems((current) => current.map((i) => (i.key === key ? { ...i, comment } : i)));
+    change((current) => current.map((i) => (i.key === key ? { ...i, comment } : i)));
 
-  const removeLine = (key: string) => setItems((current) => current.filter((i) => i.key !== key));
+  const removeLine = (key: string) => change((current) => current.filter((i) => i.key !== key));
 
   const minusLine = (key: string) =>
-    setItems((current) =>
-      current.map((i) => (i.key === key ? { ...i, qty: i.qty - 1 } : i)).filter((i) => i.qty > 0)
-    );
+    change((current) => current.map((i) => (i.key === key ? { ...i, qty: i.qty - 1 } : i)).filter((i) => i.qty > 0));
 
   const plusLine = (key: string) =>
-    setItems((current) => current.map((i) => (i.key === key ? { ...i, qty: i.qty + 1 } : i)));
+    change((current) => current.map((i) => (i.key === key ? { ...i, qty: Math.min(MAX_LINE_QTY, i.qty + 1) } : i)));
 
   /** «−» on a tile: one dish less; for a sushi set — the last set of that kind. */
   const minusTile = (item: MenuItem) => {
@@ -457,6 +521,7 @@ export function OrderComposer({
       set,
       candidates,
       editKey: line.key,
+      count: 1,
       chosen: Object.fromEntries(line.picks.map((pick) => [pick.menuItemId, pick.qty])),
       pickComments: Object.fromEntries(line.picks.map((pick) => [pick.menuItemId, pick.comment])),
       comment: line.comment,
@@ -491,23 +556,20 @@ export function OrderComposer({
       }));
     // Without a single sushi the kitchen wouldn't know what to make.
     if (picks.length === 0) return;
-    const { set, editKey, comment } = picking;
-    setItems((current) =>
-      editKey
-        ? current.map((line) => (line.key === editKey ? { ...line, picks, comment } : line))
-        : [
-            ...current,
-            {
-              key: `s${set.id}-${++setSeq.current}`,
-              menuItemId: set.id,
-              name: set.name,
-              portion: portionOf(set.description),
-              priceCzk: set.priceCzk,
-              qty: 1,
-              comment,
-              picks,
-            },
-          ]
+    const { set, editKey, count, comment } = picking;
+    // Each set is its own line (its own sushi); «2 сет» adds two alike.
+    const newSets = Array.from({ length: editKey ? 0 : count }, () => ({
+      key: `s${set.id}-${++setSeq.current}`,
+      menuItemId: set.id,
+      name: set.name,
+      portion: portionOf(set.description),
+      priceCzk: set.priceCzk,
+      qty: 1,
+      comment,
+      picks,
+    }));
+    change((current) =>
+      editKey ? current.map((line) => (line.key === editKey ? { ...line, picks, comment } : line)) : [...current, ...newSets]
     );
     setPicking(null);
   };
@@ -524,10 +586,9 @@ export function OrderComposer({
     savingRef.current = true;
     setSaving(true);
 
-    const result = await createTableOrder({
+    const result = await createTableOrder(draftId.current, {
       tableId,
       sessionId,
-      requestId,
       ...(serveMode ? { serveMode } : {}),
       ...(orderComment.trim() ? { comment: orderComment.trim() } : {}),
       items: items.map((i) => ({
@@ -550,7 +611,11 @@ export function OrderComposer({
     });
 
     if (!result.ok) {
-      push({ kind: "error", title: "Не сохранилось", message: result.error });
+      push(
+        isNoAnswer(result)
+          ? { kind: "error", title: "Нет ответа от сервера", message: "Заказ мог уйти. Нажмите «Отправить заказ» ещё раз — дважды он не придёт." }
+          : { kind: "error", title: "Не сохранилось", message: result.error }
+      );
       return;
     }
 
@@ -567,7 +632,7 @@ export function OrderComposer({
 
   if (!open) return null;
 
-  const tile = (item: MenuItem, hint?: string | null) => {
+  const tile = (item: MenuItem, hint?: string | null, next?: string | null) => {
     // A sushi set takes its comment in the sushi window (several sets — several lines).
     const isSet = !!setPickKind(item) && setCandidates(item).length > 0;
     const key = dishKey(item.id);
@@ -576,12 +641,14 @@ export function OrderComposer({
         key={item.id}
         item={item}
         hint={hint}
+        next={next}
         qty={qtyById.get(item.id) ?? 0}
         comment={isSet ? undefined : lineByKey.get(key)?.comment}
         commentPlaceholder={sectionById.get(item.id) === "HOOKAH" ? "Вкус, крепость" : "Комментарий"}
         onComment={isSet ? undefined : (text) => setLineComment(key, text)}
         onAdd={() => add(item)}
         onMinus={() => minusTile(item)}
+        full={(lineByKey.get(key)?.qty ?? 0) >= MAX_LINE_QTY}
       />
     );
   };
@@ -595,6 +662,7 @@ export function OrderComposer({
       value={orderComment}
       maxLength={500}
       enterKeyHint="done"
+      readOnly={saving}
       onChange={(e) => setOrderComment(e.target.value)}
       onKeyDown={(e) => {
         if (e.key === "Enter") e.currentTarget.blur();
@@ -636,7 +704,13 @@ export function OrderComposer({
   );
 
   return (
-    <div className="fixed inset-0 z-[90] flex flex-col bg-[#07070a]" role="dialog" aria-modal="true">
+    <div
+      className="fixed inset-0 z-[90] flex flex-col bg-[#07070a]"
+      // With the keyboard up the sheet is only as tall as what stays visible.
+      style={keyboard ? { top: keyboard.top, height: keyboard.height, bottom: "auto" } : undefined}
+      role="dialog"
+      aria-modal="true"
+    >
       {/* Header: table, search, sections */}
       <div className="staff-safe-top border-b border-white/10 bg-[#0c0c11] px-3 pb-2">
         <div className="mx-auto flex max-w-md items-center justify-between gap-3">
@@ -656,9 +730,19 @@ export function OrderComposer({
           <div className="relative">
             <input
               className="h-9 w-full rounded-xl border border-white/10 bg-black/40 pl-3 pr-9 text-[13px] text-white outline-none placeholder:text-white/35 focus:border-white/25"
-              placeholder="Поиск по меню…"
+              placeholder="Поиск: «2 кол», «батат», «mojito»"
               value={search}
+              enterKeyHint="enter"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
               onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+                e.preventDefault();
+                addFirstHit(e.currentTarget);
+              }}
             />
             {search ? (
               <button
@@ -672,7 +756,7 @@ export function OrderComposer({
             ) : null}
           </div>
 
-          {!query && sections.length > 1 ? (
+          {!searching && sections.length > 1 ? (
             <div className="flex gap-1 rounded-xl border border-white/10 bg-black/30 p-0.5">
               {sections.map((s) => (
                 <button
@@ -690,7 +774,7 @@ export function OrderComposer({
             </div>
           ) : null}
 
-          {!query && sectionCats.length > 1 ? (
+          {!searching && sectionCats.length > 1 ? (
             <div className="flex gap-2 overflow-x-auto pb-0.5 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               {sectionCats.map((c) => {
                 const { group, sub } = splitCatName(c.name);
@@ -706,28 +790,41 @@ export function OrderComposer({
       </div>
 
       {/* Tiles */}
-      <div ref={scrollRef} className="flex-1 overflow-y-auto px-3 py-2.5">
+      <div ref={scrollRef} className="flex-1 overflow-y-auto overscroll-contain px-3 py-2.5">
         <div className="mx-auto max-w-md">
           {loading && !menu ? <div className="text-[13px] text-white/55">Загружаем меню…</div> : null}
+          {menuFailed && !menu ? (
+            <button
+              type="button"
+              onClick={() => setMenuAttempt((attempt) => attempt + 1)}
+              className="text-left text-[13px] text-red-200/80"
+            >
+              Меню не загрузилось. Повторить
+            </button>
+          ) : null}
 
-          {query ? (
-            // Search: matching dishes from every section.
-            <div className="grid grid-cols-2 gap-1">{searchResults.map(({ item, hint }) => tile(item, hint))}</div>
+          {searching ? (
+            // Search: matching dishes from every section, the best first — Enter adds it.
+            <div className="grid grid-cols-2 gap-1">
+              {searchResults.map(({ item, hint }, index) =>
+                tile(item, hint, index === 0 ? (searchQty > 1 ? `↵ ${searchQty} шт.` : "↵ добавить") : null)
+              )}
+            </div>
           ) : activeCat ? (
             // The dishes of the category, two per row.
             <div className="grid grid-cols-2 gap-1">{activeCat.items.map((i) => tile(i))}</div>
           ) : null}
 
-          {!loading && query && searchResults.length === 0 ? (
+          {!loading && searching && searchResults.length === 0 ? (
             <div className="rounded-xl border border-white/10 bg-white/[0.04] p-3 text-[13px] text-white/60">
-              Ничего не найдено.
+              {searchText ? "Ничего не найдено." : `${searchQty} шт. — наберите блюдо`}
             </div>
           ) : null}
         </div>
       </div>
 
-      {/* The order in one line + send */}
-      <div className="staff-safe-bottom border-t border-white/10 bg-[#0c0c11] px-3 pt-2">
+      {/* The order in one line + send (right above the keyboard, if it is up) */}
+      <div className={["border-t border-white/10 bg-[#0c0c11] px-3 pt-2", keyboard ? "pb-2" : "staff-safe-bottom"].join(" ")}>
         <div className="mx-auto max-w-md">
           <button
             type="button"
@@ -747,7 +844,8 @@ export function OrderComposer({
             </span>
             <span className="shrink-0 text-[16px] font-bold text-white">{totalCzk} Kč</span>
           </button>
-          {orderCommentField}
+          {/* While searching the dishes get the room. */}
+          {searching ? null : orderCommentField}
           {sendButtons}
         </div>
       </div>
@@ -769,7 +867,7 @@ export function OrderComposer({
                 Готово
               </button>
             </div>
-            <div className="flex-1 space-y-1.5 overflow-y-auto px-3 pb-2">
+            <div className="flex-1 space-y-1.5 overflow-y-auto overscroll-contain px-3 pb-2">
               {items.map((line) => (
                 <div key={line.key} className="rounded-xl border border-white/10 bg-white/[0.04] p-2">
                   <div className="flex items-center gap-2">
@@ -847,7 +945,9 @@ export function OrderComposer({
             <div className="flex items-center justify-between gap-3 px-3 pb-2 pt-3">
               <div className="min-w-0">
                 <div className="truncate text-[15px] font-semibold text-white">{picking.set.name}</div>
-                <div className="text-[11.5px] text-white/50">Выберите суши · {picking.set.priceCzk} Kč за сет</div>
+                <div className="text-[11.5px] text-white/50">
+                  Выберите суши · {picking.set.priceCzk} Kč за сет{picking.count > 1 ? ` · сетов: ${picking.count}` : ""}
+                </div>
               </div>
               <button
                 type="button"
@@ -857,7 +957,7 @@ export function OrderComposer({
                 Отмена
               </button>
             </div>
-            <div className="flex-1 overflow-y-auto px-3 pb-2">
+            <div className="flex-1 overflow-y-auto overscroll-contain px-3 pb-2">
               <div className="grid grid-cols-2 gap-1">
                 {picking.candidates.map((candidate) => (
                   <ItemTile
@@ -895,7 +995,11 @@ export function OrderComposer({
                 onClick={confirmPicks}
                 className="h-12 w-full rounded-xl bg-white text-[15px] font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
               >
-                {pickedCount === 0 ? "Выберите суши" : picking.editKey ? `Сохранить · ${pickedCount} шт.` : `Добавить · ${pickedCount} шт.`}
+                {pickedCount === 0
+                  ? "Выберите суши"
+                  : picking.editKey
+                    ? `Сохранить · ${pickedCount} шт.`
+                    : `Добавить${picking.count > 1 ? ` ×${picking.count}` : ""} · ${pickedCount} шт.`}
               </button>
             </div>
           </div>

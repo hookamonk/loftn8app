@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { useI18n } from "@/providers/i18n";
 import { useEscapeToClose } from "@/lib/useModalA11y";
 import { TipPicker, type TipChoice } from "@/components/TipPicker";
@@ -9,16 +9,18 @@ function QtyInline({
   qty,
   onMinus,
   onPlus,
+  isCz,
 }: {
   qty: number;
   onMinus: () => void;
   onPlus: () => void;
+  isCz: boolean;
 }) {
   return (
     <div className="flex h-11 items-center justify-between rounded-2xl border border-white/10 bg-black/30 px-1.5">
       <button
         type="button"
-        aria-label="−"
+        aria-label={isCz ? "Méně" : "Fewer"}
         className="grid h-9 w-9 place-items-center rounded-xl border border-white/10 bg-white/5 text-lg text-white active:bg-white/15"
         onClick={onMinus}
       >
@@ -27,7 +29,7 @@ function QtyInline({
       <div className="w-8 text-center text-sm font-semibold text-white">{qty}</div>
       <button
         type="button"
-        aria-label="+"
+        aria-label={isCz ? "Více" : "More"}
         className="grid h-9 w-9 place-items-center rounded-xl border border-white/10 bg-white/5 text-lg text-white active:bg-white/15"
         onClick={onPlus}
       >
@@ -37,24 +39,7 @@ function QtyInline({
   );
 }
 
-export function PaymentSheet({
-  open,
-  onClose,
-  onPick,
-  onSelectAll,
-  availablePointsCzk = 0,
-  pendingPointsCzk = 0,
-  useLoyalty,
-  onToggleLoyalty,
-  items = [],
-  selectedQtyByKey = {},
-  selectedTotalCzk = 0,
-  cashbackAppliedCzk = 0,
-  tip,
-  onChangeTip,
-  finalPayableCzk = 0,
-  onChangeSelectedQty,
-}: {
+type PaymentSheetProps = {
   open: boolean;
   onClose: () => void;
   onPick: (m: "CARD" | "CASH") => void;
@@ -79,18 +64,36 @@ export function PaymentSheet({
   onChangeTip: (choice: TipChoice) => void;
   finalPayableCzk?: number;
   onChangeSelectedQty?: (key: string, qty: number) => void;
-}) {
+};
+
+/** Mounted only while open, so every opening starts at «choose items» with an empty search. */
+export function PaymentSheet(props: PaymentSheetProps) {
+  if (!props.open) return null;
+  return <OpenPaymentSheet {...props} />;
+}
+
+function OpenPaymentSheet({
+  onClose,
+  onPick,
+  onSelectAll,
+  availablePointsCzk = 0,
+  pendingPointsCzk = 0,
+  useLoyalty,
+  onToggleLoyalty,
+  items = [],
+  selectedQtyByKey = {},
+  selectedTotalCzk = 0,
+  cashbackAppliedCzk = 0,
+  tip,
+  onChangeTip,
+  finalPayableCzk = 0,
+  onChangeSelectedQty,
+}: PaymentSheetProps) {
   const { isCz } = useI18n();
+  const titleId = useId();
   const [step, setStep] = useState<"select" | "method">("select");
   const [query, setQuery] = useState("");
-  useEscapeToClose(open, onClose);
-
-  useEffect(() => {
-    if (open) {
-      setStep("select");
-      setQuery("");
-    }
-  }, [open]);
+  useEscapeToClose(true, onClose);
 
   const selectedItemsCount = useMemo(
     () => items.reduce((sum, item) => sum + Math.max(selectedQtyByKey[item.key] ?? 0, 0), 0),
@@ -106,14 +109,13 @@ export function PaymentSheet({
     });
   }, [items, query]);
 
-  if (!open) return null;
-
   return (
     <div
-      className="fixed inset-0 z-[95] flex items-end justify-center bg-black/70 px-4 pb-4 backdrop-blur-sm"
+      className="fixed inset-0 z-[95] flex items-end justify-center bg-black/70 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] backdrop-blur-sm"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
+      aria-labelledby={titleId}
     >
       <div
         className="w-full max-w-md rounded-3xl border border-white/10 bg-[#0d0d0d] p-4 shadow-[0_24px_90px_rgba(0,0,0,0.65)]"
@@ -121,7 +123,9 @@ export function PaymentSheet({
       >
         {step === "select" ? (
           <>
-            <div className="text-sm font-semibold text-white">{isCz ? "Vyberte položky k platbě" : "Choose items to pay"}</div>
+            <div id={titleId} className="text-sm font-semibold text-white">
+              {isCz ? "Vyberte položky k platbě" : "Choose items to pay"}
+            </div>
 
             {items.length ? (
               <div className="mt-3 rounded-2xl border border-white/10 bg-white/[0.04] p-3">
@@ -131,6 +135,7 @@ export function PaymentSheet({
                 </div>
 
                 <input
+                  aria-label={isCz ? "Najít jídlo nebo nápoj" : "Find a dish or drink"}
                   className="mt-3 w-full rounded-xl border border-white/10 bg-black/30 px-4 py-3 text-sm text-white placeholder:text-white/40 outline-none"
                   placeholder={isCz ? "Najít jídlo nebo nápoj…" : "Find a dish or drink…"}
                   value={query}
@@ -174,6 +179,7 @@ export function PaymentSheet({
 
                           <div className="w-[112px] shrink-0">
                             <QtyInline
+                              isCz={isCz}
                               qty={qty}
                               onMinus={() => onChangeSelectedQty?.(item.key, Math.max(qty - 1, 0))}
                               onPlus={() => onChangeSelectedQty?.(item.key, Math.min(qty + 1, item.availableQty))}
@@ -227,7 +233,9 @@ export function PaymentSheet({
           </>
         ) : (
           <>
-            <div className="text-sm font-semibold text-white">{isCz ? "Zvolte způsob platby" : "Choose how you want to pay"}</div>
+            <div id={titleId} className="text-sm font-semibold text-white">
+              {isCz ? "Zvolte způsob platby" : "Choose how you want to pay"}
+            </div>
 
             <div className="mt-3 rounded-2xl border border-white/10 bg-white/[0.04] p-3">
               <div className="flex items-center justify-between gap-3 text-sm text-white/70">
@@ -290,13 +298,6 @@ export function PaymentSheet({
               onClick={() => onPick("CASH")}
             >
               {isCz ? "Hotově" : "Cash"}
-            </button>
-
-            <button
-              disabled
-              className="mt-2 w-full rounded-xl border border-dashed border-white/10 bg-white/[0.04] px-4 py-3 text-sm font-semibold text-white/35"
-            >
-              Apple Pay {isCz ? "(již brzy)" : "(coming soon)"}
             </button>
 
             <div className="mt-3 flex gap-3">

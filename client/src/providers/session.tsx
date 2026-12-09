@@ -13,7 +13,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { storage } from "@/lib/storage";
 import { api } from "@/lib/api";
 import { sleep } from "@/lib/http";
-import { setVenueSlug, VENUE_CHANGE_EVENT } from "@/lib/venue";
+import { resolveVenueSlug, setVenueSlug, VENUE_CHANGE_EVENT, type VenueSlug } from "@/lib/venue";
 import { markVisitEnded, type VisitEnded } from "@/lib/guestFlow";
 
 type GuestSessionMeResponse =
@@ -33,19 +33,27 @@ type GuestSessionMeResponse =
       expired?: boolean;
     };
 
+/** The guest's visit at the table: one per sitting (a re-scan of the same table continues it). */
+export type GuestVisit = { id: string; venueSlug: VenueSlug | null };
+
 type SessionState = {
   tableCode: string | null;
+  /** Known once the session is ready; null before and after the visit. */
+  visit: GuestVisit | null;
   setTableCode: (code: string | null) => void;
   clearSession: (opts?: { redirect?: boolean; visitEnded?: VisitEnded }) => void;
   sessionReady: boolean;
   sessionError: string | null;
+  /** The last restore got no answer (offline, server down): it is retried, the table is kept. */
+  restoreFailed: boolean;
+  /** A restore is running right now (a tap on «try again» would do nothing). */
+  restoring: boolean;
   restoreSession: () => Promise<void>;
 };
 
 const Ctx = createContext<SessionState | null>(null);
 
 const TABLE_KEY = "tableCode";
-const SESSION_WATCHDOG_MS = 10000;
 // /guest/me gave no answer: ask again after 2 s, 4 s, 8 s … at most this.
 const RESTORE_RETRY_MAX_MS = 30_000;
 
@@ -74,6 +82,9 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   const [tableCode, _setTableCode] = useState<string | null>(null);
   const [sessionReady, setSessionReady] = useState(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
+  const [visit, setVisit] = useState<GuestVisit | null>(null);
+  const [restoreFailed, setRestoreFailed] = useState(false);
+  const [restoring, setRestoring] = useState(false);
 
   const restoreInFlightRef = useRef(false);
   // No answer from /guest/me (Wi-Fi gone, timeout, server down) says nothing
@@ -96,6 +107,8 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     _setTableCode(code);
     setSessionReady(false);
     setSessionError(null);
+    setRestoreFailed(false);
+    setVisit(null);
     if (code) storage.set(TABLE_KEY, code);
     else storage.del(TABLE_KEY);
   }, []);
@@ -106,6 +119,8 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       _setTableCode(null);
       setSessionReady(false);
       setSessionError("No table selected");
+      setRestoreFailed(false);
+      setVisit(null);
       storage.del(TABLE_KEY);
 
       if (opts?.redirect && isGuestProtectedPath(pathnameRef.current)) {
@@ -120,6 +135,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   const restoreSession = useCallback(async () => {
     if (restoreInFlightRef.current) return;
     restoreInFlightRef.current = true;
+    setRestoring(true);
 
     try {
       setSessionError(null);
@@ -130,8 +146,8 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         _setTableCode(savedCode);
       }
 
-      // 1) пробуем использовать существующую guest session
-      //    (one retry if the network failed — never re-open a table instead)
+      // The visit this phone has (one retry if the network failed — never
+      // re-open a table instead).
       let guestSession: GuestSessionMeResponse | null = null;
       try {
         guestSession = await api<GuestSessionMeResponse>("/guest/me");
@@ -141,11 +157,12 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       }
 
       // Still no answer (timeout / network / server error): NOT "no live
-      // session". The remembered table stays (the screen keeps «Restoring…»
-      // or what it shows) and the restore runs again shortly, or at once when
-      // the phone is back online / the app comes back to the screen.
-      const rememberedCode = savedCode ?? tableCodeRef.current;
-      if (!guestSession && rememberedCode) {
+      // session" — never «scan the QR» for a guest who may well have a table.
+      // A remembered table stays, the screen keeps «Restoring…» with a retry,
+      // and the restore runs again shortly, or at once when the phone is back
+      // online / the app comes back to the screen.
+      if (!guestSession) {
+        setRestoreFailed(true);
         restoreFailuresRef.current += 1;
         const delay = Math.min(RESTORE_RETRY_MAX_MS, 2000 * 2 ** Math.min(restoreFailuresRef.current - 1, 4));
         if (restoreRetryTimerRef.current !== null) window.clearTimeout(restoreRetryTimerRef.current);
@@ -157,36 +174,40 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       }
 
       // A real answer: no more retries pending.
+      setRestoreFailed(false);
       restoreFailuresRef.current = 0;
       if (restoreRetryTimerRef.current !== null) {
         window.clearTimeout(restoreRetryTimerRef.current);
         restoreRetryTimerRef.current = null;
       }
 
-      if (guestSession) {
-        if (guestSession.ok && guestSession.session) {
-          const actualCode = guestSession.session.table.code;
-          const actualVenueSlug = guestSession.session.venue?.slug;
-          if (actualVenueSlug) {
-            setVenueSlug(actualVenueSlug);
-          }
-          if (actualCode && actualCode !== tableCodeRef.current) {
-            tableCodeRef.current = actualCode;
-            _setTableCode(actualCode);
-            storage.set(TABLE_KEY, actualCode);
-          }
-          setSessionReady(true);
-          return;
+      if (guestSession.ok && guestSession.session) {
+        const actualCode = guestSession.session.table.code;
+        const actualVenueSlug = guestSession.session.venue?.slug;
+        if (actualVenueSlug) {
+          setVenueSlug(actualVenueSlug);
         }
-        if (guestSession.expired) {
-          clearSession({ redirect: true, visitEnded: "ended" });
-          return;
+        if (actualCode && actualCode !== tableCodeRef.current) {
+          tableCodeRef.current = actualCode;
+          _setTableCode(actualCode);
+          storage.set(TABLE_KEY, actualCode);
         }
+        const visitId = guestSession.session.id;
+        const visitVenue = resolveVenueSlug(actualVenueSlug);
+        setVisit((current) =>
+          current?.id === visitId && current.venueSlug === visitVenue ? current : { id: visitId, venueSlug: visitVenue }
+        );
+        setSessionReady(true);
+        return;
+      }
+      if (guestSession.expired) {
+        clearSession({ redirect: true, visitEnded: "ended" });
+        return;
       }
 
-      // 2) No live session on this phone: the visit is over. A table code
-      //    remembered from it is NOT re-opened silently (that sat guests at
-      //    an old table, even in another venue) — the guest scans the QR.
+      // No live session on this phone: the visit is over. A table code
+      // remembered from it is NOT re-opened silently (that sat guests at an
+      // old table, even in another venue) — the guest scans the QR.
       const code = savedCode ?? tableCodeRef.current;
       if (code) {
         storage.del(TABLE_KEY);
@@ -194,10 +215,12 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         _setTableCode(null);
       }
       setSessionError("No table selected");
+      setVisit(null);
 
       setSessionReady(false);
     } finally {
       restoreInFlightRef.current = false;
+      setRestoring(false);
     }
   }, [clearSession]);
 
@@ -267,55 +290,19 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener(VENUE_CHANGE_EVENT, onVenueChange as EventListener);
   }, [clearSession]);
 
-  useEffect(() => {
-    if (!isGuestProtectedPath(pathname)) return;
-    if (!tableCode) return;
-
-    let stopped = false;
-
-    const checkSession = async () => {
-      try {
-        const guestSession = await api<GuestSessionMeResponse>("/guest/me");
-        if (stopped) return;
-
-        if (!guestSession.ok || !guestSession.session) {
-          clearSession({ redirect: true, visitEnded: guestSession.expired ? "ended" : undefined });
-        }
-      } catch {
-        // ignore transient request failures here
-      }
-    };
-
-    void checkSession();
-    // Only poll while the tab is actually visible — no point burning battery /
-    // data checking the session every few seconds in a backgrounded tab.
-    const timer = window.setInterval(() => {
-      if (document.visibilityState !== "visible") return;
-      void checkSession();
-    }, SESSION_WATCHDOG_MS);
-
-    const onVisible = () => {
-      if (document.visibilityState === "visible") void checkSession();
-    };
-    document.addEventListener("visibilitychange", onVisible);
-
-    return () => {
-      stopped = true;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [pathname, tableCode, clearSession]);
-
   const value = useMemo(
     () => ({
       tableCode,
+      visit,
       setTableCode,
       clearSession,
       sessionReady,
       sessionError,
+      restoreFailed,
+      restoring,
       restoreSession,
     }),
-    [tableCode, setTableCode, clearSession, sessionReady, sessionError, restoreSession]
+    [tableCode, visit, setTableCode, clearSession, sessionReady, sessionError, restoreFailed, restoring, restoreSession]
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

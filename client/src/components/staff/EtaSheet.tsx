@@ -11,7 +11,8 @@ import { StaffSheet } from "@/components/staff/StaffSheet";
  * «Готово» as usual; nothing happens if it runs late.
  */
 
-export const ETA_CHOICES = [10, 15, 20, 25, 30, 35, 40] as const;
+// Keep in step with ETA_MINUTES in server/src/modules/staff/tickets.service.ts.
+const ETA_CHOICES = [10, 15, 20, 25, 30, 35, 40] as const;
 
 export type EtaTarget = { ticketId: string; tableCode: string; current: number | null };
 

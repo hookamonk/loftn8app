@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ADMIN_VENUES,
   getAdminMenu,
@@ -18,8 +18,7 @@ import {
 } from "@/lib/staffApi";
 import { useStaffSession } from "@/providers/staffSession";
 import { useToast } from "@/providers/toast";
-
-const VENUES = ADMIN_VENUES;
+import { MAIN_ADMIN_VENUE, Segmented } from "../adminUi";
 
 const SECTIONS: Array<{ key: AdminMenuSection; label: string }> = [
   { key: "DISHES", label: "Кухня" },
@@ -39,11 +38,20 @@ const STATIONS: Array<{ key: AdminMenuSection; label: string }> = [
 ];
 const stationLabel = (s: AdminMenuSection) => STATIONS.find((x) => x.key === s)?.label ?? s;
 
+// The server's limits (menuAdmin.routes.ts): checked here so the admin sees why.
+const MAX_PRICE_CZK = 1_000_000;
+const ITEM_NAME_MAX = 160;
+const DESCRIPTION_MAX = 1000;
+const CATEGORY_NAME_MAX = 120;
+
 type ItemDraft = {
   id?: number;
   categoryId: number;
   name: string;
   nameCs: string;
+  nameRu: string;
+  /** Editing: the Russian name as loaded — sent back only when changed. */
+  nameRuLoaded?: string;
   description: string;
   descriptionCs: string;
   priceCzk: string;
@@ -72,7 +80,7 @@ export default function StaffAdminMenuPage() {
   const isAdmin = staff?.role === "ADMIN";
   const { push } = useToast();
 
-  const [venue, setVenue] = useState<AdminMenuVenue>("zizkov");
+  const [venue, setVenue] = useState<AdminMenuVenue>(MAIN_ADMIN_VENUE);
   const [menu, setMenu] = useState<AdminMenu | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
@@ -80,11 +88,15 @@ export default function StaffAdminMenuPage() {
 
   const [itemDraft, setItemDraft] = useState<ItemDraft | null>(null);
   const [categoryDraft, setCategoryDraft] = useState<CategoryDraft | null>(null);
+  // Venues tapped quickly: a slower answer for an older one never shows.
+  const loadSeqRef = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setErr(null);
     const r = await getAdminMenu(venue);
+    if (seq !== loadSeqRef.current) return;
     if (!r.ok) {
       setErr(r.error || "Не удалось загрузить меню");
       setLoading(false);
@@ -95,44 +107,68 @@ export default function StaffAdminMenuPage() {
   }, [venue]);
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- loads on every venue change; stale answers are dropped
     void load();
   }, [load]);
+
+  // Another venue: its menu only — never the previous one's items under its name.
+  const chooseVenue = (next: AdminMenuVenue) => {
+    if (next === venue) return;
+    setMenu(null);
+    setVenue(next);
+  };
 
   const categories = menu?.categories ?? [];
 
   // ===== Item actions =====
   const saveItem = async () => {
     if (!itemDraft) return;
-    const price = Number(itemDraft.priceCzk);
     if (!itemDraft.name.trim()) {
       push({ kind: "error", title: "Название обязательно" });
       return;
     }
-    if (!Number.isFinite(price) || price < 0) {
-      push({ kind: "error", title: "Некорректная цена" });
+    // Empty is not 0 Kč: a free item needs an explicit «0».
+    const priceText = itemDraft.priceCzk.trim();
+    if (!/^\d+$/.test(priceText)) {
+      push({ kind: "error", title: "Укажите цену" });
+      return;
+    }
+    if (Number(priceText) > MAX_PRICE_CZK) {
+      push({ kind: "error", title: "Цена слишком большая" });
       return;
     }
 
     setBusy(true);
+    const nameCs = itemDraft.nameCs.trim();
+    const nameRu = itemDraft.nameRu.trim();
+    const description = itemDraft.description.trim();
+    const descriptionCs = itemDraft.descriptionCs.trim();
     const payload = {
       name: itemDraft.name.trim(),
-      nameCs: itemDraft.nameCs.trim() || undefined,
-      description: itemDraft.description.trim() || undefined,
-      descriptionCs: itemDraft.descriptionCs.trim() || undefined,
-      priceCzk: Math.round(price),
+      priceCzk: Number(priceText),
       isActive: itemDraft.isActive,
       staffOnly: itemDraft.staffOnly,
+      categoryId: itemDraft.categoryId,
     };
 
     const r = itemDraft.id
       ? await updateAdminItem(venue, itemDraft.id, {
           ...payload,
-          categoryId: itemDraft.categoryId,
+          // Emptied → removed (left out, the old text would stay).
+          nameCs: nameCs || null,
+          description: description || null,
+          descriptionCs: descriptionCs || null,
+          // Only when changed (a page loaded before the field existed would
+          // otherwise wipe it).
+          ...(nameRu !== (itemDraft.nameRuLoaded ?? "").trim() ? { nameRu: nameRu || null } : {}),
           station: itemDraft.station || null,
         })
       : await createAdminItem(venue, {
           ...payload,
-          categoryId: itemDraft.categoryId,
+          nameCs: nameCs || undefined,
+          nameRu: nameRu || undefined,
+          description: description || undefined,
+          descriptionCs: descriptionCs || undefined,
           ...(itemDraft.station ? { station: itemDraft.station } : {}),
         });
     setBusy(false);
@@ -197,14 +233,12 @@ export default function StaffAdminMenuPage() {
       return;
     }
     setBusy(true);
-    const payload = {
-      name: categoryDraft.name.trim(),
-      nameCs: categoryDraft.nameCs.trim() || undefined,
-      section: categoryDraft.section,
-    };
+    const name = categoryDraft.name.trim();
+    const nameCs = categoryDraft.nameCs.trim();
     const r = categoryDraft.id
-      ? await updateAdminCategory(venue, categoryDraft.id, payload)
-      : await createAdminCategory(venue, payload);
+      ? // Emptied CZ name → removed (left out, the old one would stay).
+        await updateAdminCategory(venue, categoryDraft.id, { name, nameCs: nameCs || null, section: categoryDraft.section })
+      : await createAdminCategory(venue, { name, nameCs: nameCs || undefined, section: categoryDraft.section });
     setBusy(false);
     if (!r.ok) {
       push({ kind: "error", title: "Ошибка", message: r.error });
@@ -249,25 +283,7 @@ export default function StaffAdminMenuPage() {
     <div className="space-y-4">
       <div className="rounded-[24px] border border-white/10 bg-white/[0.05] p-5">
         <div className="mb-2 text-xs uppercase tracking-[0.14em] text-white/45">Точка</div>
-        <div className="flex flex-wrap gap-2">
-          {VENUES.map((v) => {
-            const active = v.key === venue;
-            return (
-              <button
-                key={v.key}
-                onClick={() => setVenue(v.key)}
-                className={[
-                  "rounded-2xl border px-4 py-2 text-sm font-semibold transition",
-                  active
-                    ? "border-white/20 bg-white text-black"
-                    : "border-white/10 bg-white/5 text-white/70 hover:bg-white/10 hover:text-white",
-                ].join(" ")}
-              >
-                {v.label}
-              </button>
-            );
-          })}
-        </div>
+        <Segmented value={venue} options={ADMIN_VENUES} onChange={chooseVenue} />
         <div className="mt-4 flex flex-wrap gap-2">
           <button
             className={btnPrimary}
@@ -406,6 +422,8 @@ export default function StaffAdminMenuPage() {
                               categoryId: cat.id,
                               name: it.name,
                               nameCs: it.nameCs ?? "",
+                              nameRu: it.nameRu ?? "",
+                              nameRuLoaded: it.nameRu ?? "",
                               description: it.description ?? "",
                               descriptionCs: it.descriptionCs ?? "",
                               priceCzk: String(it.priceCzk),
@@ -432,6 +450,7 @@ export default function StaffAdminMenuPage() {
                       categoryId: cat.id,
                       name: "",
                       nameCs: "",
+                      nameRu: "",
                       description: "",
                       descriptionCs: "",
                       priceCzk: "",
@@ -469,14 +488,23 @@ export default function StaffAdminMenuPage() {
             <input
               className={field}
               placeholder="Название"
+              maxLength={ITEM_NAME_MAX}
               value={itemDraft.name}
               onChange={(e) => setItemDraft({ ...itemDraft, name: e.target.value })}
             />
             <input
               className={field}
               placeholder="Название (CZ) — необязательно"
+              maxLength={ITEM_NAME_MAX}
               value={itemDraft.nameCs}
               onChange={(e) => setItemDraft({ ...itemDraft, nameCs: e.target.value })}
+            />
+            <input
+              className={field}
+              placeholder="Как называют официанты (RU) — для поиска"
+              maxLength={ITEM_NAME_MAX}
+              value={itemDraft.nameRu}
+              onChange={(e) => setItemDraft({ ...itemDraft, nameRu: e.target.value })}
             />
             <input
               className={field}
@@ -488,12 +516,14 @@ export default function StaffAdminMenuPage() {
             <textarea
               className={`${field} min-h-[80px] resize-y`}
               placeholder="Описание — необязательно"
+              maxLength={DESCRIPTION_MAX}
               value={itemDraft.description}
               onChange={(e) => setItemDraft({ ...itemDraft, description: e.target.value })}
             />
             <textarea
               className={`${field} min-h-[64px] resize-y`}
               placeholder="Описание (CZ) — необязательно"
+              maxLength={DESCRIPTION_MAX}
               value={itemDraft.descriptionCs}
               onChange={(e) => setItemDraft({ ...itemDraft, descriptionCs: e.target.value })}
             />
@@ -551,12 +581,14 @@ export default function StaffAdminMenuPage() {
             <input
               className={field}
               placeholder="Название"
+              maxLength={CATEGORY_NAME_MAX}
               value={categoryDraft.name}
               onChange={(e) => setCategoryDraft({ ...categoryDraft, name: e.target.value })}
             />
             <input
               className={field}
               placeholder="Название (CZ) — необязательно"
+              maxLength={CATEGORY_NAME_MAX}
               value={categoryDraft.nameCs}
               onChange={(e) => setCategoryDraft({ ...categoryDraft, nameCs: e.target.value })}
             />

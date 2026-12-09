@@ -29,7 +29,8 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   // Only the auto-dismiss timers still pending (each one leaves when it fires).
   const timersRef = useRef<Set<number>>(new Set());
 
-  const push: ToastCtx["push"] = (t, ttlMs = 2400) => {
+  // A toast with a button stays long enough to be read and tapped.
+  const push: ToastCtx["push"] = (t, ttlMs = t.action ? 6000 : 2400) => {
     const id = `${Date.now()}_${Math.random().toString(16).slice(2)}`;
     const toast: ToastItem = { id, ...t };
     setItems((prev) => [...prev, toast]);
@@ -67,7 +68,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       <div
         role="status"
         aria-live="polite"
-        className="fixed bottom-28 left-0 right-0 z-[100] mx-auto flex max-w-md flex-col gap-2 px-4"
+        className="fixed bottom-[calc(max(1rem,env(safe-area-inset-bottom))_+_96px)] left-0 right-0 z-[100] mx-auto flex max-w-md flex-col gap-2 px-4"
       >
         {items.map((t) => (
           <div
@@ -87,6 +88,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
 
               {t.action ? (
                 <button
+                  type="button"
                   className="shrink-0 rounded-2xl border border-white/10 bg-white/10 px-3 py-2 text-xs font-semibold text-white"
                   onClick={() => {
                     if (t.action?.onClick) t.action.onClick();

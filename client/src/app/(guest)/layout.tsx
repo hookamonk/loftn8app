@@ -7,7 +7,8 @@ export default function GuestLayout({ children }: { children: React.ReactNode })
     <>
       <GuestBranchGuard />
       <Suspense fallback={null}>
-        <div className="pb-28">{children}</div>
+        {/* Top inset: clear of the iPhone status bar / notch in the installed app. */}
+        <div className="pb-28 pt-[env(safe-area-inset-top)]">{children}</div>
       </Suspense>
       <BottomNav />
     </>

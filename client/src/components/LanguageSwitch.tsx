@@ -12,15 +12,16 @@ export function LanguageSwitch() {
   useEffect(() => {
     if (!open) return;
 
-    const onPointerDown = (event: MouseEvent) => {
+    // pointerdown, not mousedown: iOS fires no mousedown for a tap on plain background.
+    const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (!target) return;
       if (rootRef.current?.contains(target)) return;
       setOpen(false);
     };
 
-    window.addEventListener("mousedown", onPointerDown);
-    return () => window.removeEventListener("mousedown", onPointerDown);
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
   }, [open]);
 
   // Stay pinned at the very top; hide while the page is scrolled so it never
@@ -48,7 +49,8 @@ export function LanguageSwitch() {
     <div
       ref={rootRef}
       className={[
-        "fixed right-4 top-4 z-[80] transition-all duration-300",
+        // Clear of the iPhone status bar / notch in the installed app.
+        "fixed right-[max(1rem,env(safe-area-inset-right))] top-[calc(env(safe-area-inset-top)_+_1rem)] z-[80] transition-all duration-300",
         hidden
           ? "pointer-events-none -translate-y-3 opacity-0"
           : "pointer-events-auto translate-y-0 opacity-100",
@@ -60,6 +62,7 @@ export function LanguageSwitch() {
           onClick={() => setOpen((currentOpen) => !currentOpen)}
           aria-haspopup="menu"
           aria-expanded={open}
+          aria-label={current.label}
           className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-black/60 px-3 py-2 text-[11px] font-semibold tracking-[0.14em] text-white shadow-[0_12px_40px_rgba(0,0,0,0.45)] backdrop-blur-xl transition hover:bg-black/72"
         >
           <span className="text-sm leading-none">{current.flag}</span>
@@ -68,9 +71,13 @@ export function LanguageSwitch() {
         </button>
 
         {open ? (
-          <div className="absolute right-0 mt-2 w-44 overflow-hidden rounded-2xl border border-white/10 bg-[#111111]/96 p-1.5 shadow-[0_18px_48px_rgba(0,0,0,0.42)] backdrop-blur-xl">
+          <div
+            role="menu"
+            className="absolute right-0 mt-2 w-44 overflow-hidden rounded-2xl border border-white/10 bg-[#111111]/96 p-1.5 shadow-[0_18px_48px_rgba(0,0,0,0.42)] backdrop-blur-xl"
+          >
             <button
               type="button"
+              role="menuitem"
               onClick={() => {
                 setLang("en");
                 setOpen(false);
@@ -86,6 +93,7 @@ export function LanguageSwitch() {
             </button>
             <button
               type="button"
+              role="menuitem"
               onClick={() => {
                 setLang("cs");
                 setOpen(false);

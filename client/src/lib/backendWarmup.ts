@@ -4,19 +4,27 @@ import { sleep } from "@/lib/http";
 
 const HEALTH_URL = "/api/health";
 const WARM_TTL_MS = 45_000;
+// A write waits for this check: a ping that hangs is cut off, and after a few
+// tries the write goes out anyway (and fails or waits on its own).
+const PING_TIMEOUT_MS = 4000;
+const MAX_PINGS = 3;
 
 let lastWarmAt = 0;
 let inFlight: Promise<void> | null = null;
 
 async function pingHealth() {
-  const res = await fetch(HEALTH_URL, {
-    method: "GET",
-    credentials: "include",
-    cache: "no-store",
-  });
-
-  if (!res.ok) {
-    throw new Error(`HEALTH_${res.status}`);
+  const timeout = new AbortController();
+  const timer = window.setTimeout(() => timeout.abort(), PING_TIMEOUT_MS);
+  try {
+    const res = await fetch(HEALTH_URL, {
+      method: "GET",
+      credentials: "include",
+      cache: "no-store",
+      signal: timeout.signal,
+    });
+    if (!res.ok) throw new Error(`HEALTH_${res.status}`);
+  } finally {
+    window.clearTimeout(timer);
   }
 }
 
@@ -40,16 +48,13 @@ export async function ensureBackendWarm() {
   }
 
   inFlight = (async () => {
-    for (let attempt = 1; attempt <= 6; attempt += 1) {
+    for (let attempt = 1; attempt <= MAX_PINGS; attempt += 1) {
       try {
         await pingHealth();
         lastWarmAt = Date.now();
         return;
       } catch {
-        if (attempt < 6) {
-          await sleep(750 * attempt);
-          continue;
-        }
+        if (attempt < MAX_PINGS) await sleep(750 * attempt);
       }
     }
   })();

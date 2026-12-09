@@ -4,6 +4,7 @@ import { useState } from "react";
 import { cancelOrderItem } from "@/lib/staffApi";
 import { useToast } from "@/providers/toast";
 import { StaffSheet } from "@/components/staff/StaffSheet";
+import { QtyStepper } from "@/components/staff/LinePicks";
 
 /**
  * Manager only: take a line (or part of it) off an order. One sheet over the
@@ -71,29 +72,7 @@ function CancelForm({
       {target.qty > 1 ? (
         <div className="mt-4 flex items-center justify-between">
           <span className="text-sm text-white/60">Сколько</span>
-          <div className="flex h-11 items-center gap-1 rounded-xl border border-white/10 bg-black/30 px-1">
-            <button
-              type="button"
-              aria-label="Меньше"
-              className="grid h-9 w-9 place-items-center rounded-lg bg-white/5 text-lg text-white disabled:opacity-30"
-              disabled={qty <= 1}
-              onClick={() => setQty((value) => Math.max(1, value - 1))}
-            >
-              −
-            </button>
-            <span className="w-16 text-center text-sm font-semibold text-white tabular-nums">
-              {qty} из {target.qty}
-            </span>
-            <button
-              type="button"
-              aria-label="Больше"
-              className="grid h-9 w-9 place-items-center rounded-lg bg-white/5 text-lg text-white disabled:opacity-30"
-              disabled={qty >= target.qty}
-              onClick={() => setQty((value) => Math.min(target.qty, value + 1))}
-            >
-              +
-            </button>
-          </div>
+          <QtyStepper value={qty} max={target.qty} onChange={setQty} large />
         </div>
       ) : null}
 

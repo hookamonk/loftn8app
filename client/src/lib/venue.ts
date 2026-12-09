@@ -14,7 +14,12 @@ export type VenueOption = {
   shortName: string;
 };
 
-const DEFAULT_VENUE_SLUG: VenueSlug = "loft-zizkov";
+// The venues whose guests use the app. Žižkov and Garden exist in the data
+// but don't use it, so a guest is never offered them.
+const APP_VENUE_SLUGS: readonly VenueSlug[] = ["loft-nekazanka"];
+
+// Staff only: the staff app's venue until the login answer names the real one.
+const DEFAULT_STAFF_VENUE_SLUG: VenueSlug = "loft-zizkov";
 const GUEST_STORAGE_KEY = "selectedGuestVenueSlug";
 const LEGACY_STORAGE_KEY = "selectedVenueSlug";
 const STAFF_STORAGE_KEY = "selectedStaffVenueSlug";
@@ -39,26 +44,22 @@ export function resolveVenueSlug(raw?: string | null): VenueSlug | null {
   return VENUE_ALIAS_MAP[key] ?? null;
 }
 
-function normalizeVenueSlug(raw?: string | null): VenueSlug {
-  return resolveVenueSlug(raw) ?? DEFAULT_VENUE_SLUG;
-}
-
-export function getVenueCatalog(): VenueOption[] {
-  return [...VENUE_OPTIONS];
+/** The venues a guest can choose (see APP_VENUE_SLUGS). */
+export function getAppVenues(): VenueOption[] {
+  return VENUE_OPTIONS.filter((venue) => APP_VENUE_SLUGS.includes(venue.slug));
 }
 
 function readStoredSlug(key: string): VenueSlug | null {
   if (typeof window === "undefined") return null;
 
   try {
-    const value = window.localStorage.getItem(key);
-    return value ? normalizeVenueSlug(value) : null;
+    return resolveVenueSlug(window.localStorage.getItem(key));
   } catch {
     return null;
   }
 }
 
-function writeStoredSlug(key: string, slug: string | null) {
+function writeStoredSlug(key: string, slug: VenueSlug | null) {
   if (typeof window === "undefined") return;
 
   if (!slug) {
@@ -66,9 +67,10 @@ function writeStoredSlug(key: string, slug: string | null) {
     return;
   }
 
-  window.localStorage.setItem(key, normalizeVenueSlug(slug));
+  window.localStorage.setItem(key, slug);
 }
 
+/** The guest's venue (from the QR scan), or null — never a guessed one. */
 export function getStoredVenueSlug(): VenueSlug | null {
   return readStoredSlug(GUEST_STORAGE_KEY) ?? readStoredSlug(LEGACY_STORAGE_KEY);
 }
@@ -81,12 +83,8 @@ export function hasVenueSelection() {
   return getStoredVenueSlug() !== null;
 }
 
-export function getVenueSlug() {
-  return getStoredVenueSlug() ?? DEFAULT_VENUE_SLUG;
-}
-
 export function getStaffVenueSlug() {
-  return getStoredStaffVenueSlug() ?? DEFAULT_VENUE_SLUG;
+  return getStoredStaffVenueSlug() ?? DEFAULT_STAFF_VENUE_SLUG;
 }
 
 export function setVenueSlug(slug: string | null) {
@@ -101,10 +99,9 @@ export function setVenueSlug(slug: string | null) {
       window.localStorage.removeItem(LEGACY_STORAGE_KEY);
       window.localStorage.removeItem(TABLE_STORAGE_KEY);
     } else {
-      const next = resolved;
-      writeStoredSlug(GUEST_STORAGE_KEY, next);
+      writeStoredSlug(GUEST_STORAGE_KEY, resolved);
       window.localStorage.removeItem(LEGACY_STORAGE_KEY);
-      if (prev && prev !== next) {
+      if (prev && prev !== resolved) {
         window.localStorage.removeItem(TABLE_STORAGE_KEY);
       }
     }
@@ -142,9 +139,14 @@ export function setStaffVenueSlug(slug: string | null) {
   }
 }
 
+function venueOption(raw?: string | null) {
+  const slug = resolveVenueSlug(raw ?? getStoredVenueSlug());
+  return VENUE_OPTIONS.find((venue) => venue.slug === slug) ?? null;
+}
+
+/** «LOFT№8 Nekázanka»; just the brand while no venue is known. */
 export function getVenueName(raw?: string | null) {
-  const slug = normalizeVenueSlug(raw ?? getVenueSlug());
-  return getVenueCatalog().find((venue) => venue.slug === slug)?.name ?? "LOFT№8 Žižkov";
+  return venueOption(raw)?.name ?? "LOFT№8";
 }
 
 /** A staff account's venue name without the brand: «LOFT№8 Nekázanka» → «Nekázanka». */
@@ -153,7 +155,7 @@ export function shortVenueName(name?: string | null) {
   return name.replace(/^(LOFT\s*№\s*8|LoftN8|Loft N8|LOFT N8)\s*/i, "").trim();
 }
 
+/** «Nekázanka»; empty while no venue is known. */
 export function getVenueShortName(raw?: string | null) {
-  const slug = normalizeVenueSlug(raw ?? getVenueSlug());
-  return getVenueCatalog().find((venue) => venue.slug === slug)?.shortName ?? "Žižkov";
+  return venueOption(raw)?.shortName ?? "";
 }

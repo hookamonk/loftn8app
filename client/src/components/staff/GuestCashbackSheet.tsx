@@ -5,11 +5,14 @@ import {
   ADMIN_VENUES,
   adjustAdminGuestCashback,
   getAdminGuestCashback,
+  isNoAnswer,
+  newDraftId,
   type AdminCashbackVenue,
   type AdminGuestCashback,
 } from "@/lib/staffApi";
 import { useEscapeToClose } from "@/lib/useModalA11y";
 import { useToast } from "@/providers/toast";
+import { MAIN_ADMIN_VENUE } from "@/app/staff/(app)/admin/adminUi";
 
 /**
  * Admin: one guest's cashback at one venue — the balance, «Начислить» (usable
@@ -17,11 +20,15 @@ import { useToast } from "@/providers/toast";
  * every hand-made operation with who did it and why.
  */
 
-// Nekázanka first: it is the venue that uses the app.
-const VENUES = [...ADMIN_VENUES].sort((a, b) => Number(b.key === "nekazanka") - Number(a.key === "nekazanka"));
+// The venue that uses the app first.
+const VENUES = [...ADMIN_VENUES].sort(
+  (a, b) => Number(b.key === MAIN_ADMIN_VENUE) - Number(a.key === MAIN_ADMIN_VENUE)
+);
 
+// The server's CASHBACK_ADJUST_MAX_CZK.
 const MAX_CZK = 100_000;
 
+// In the venue's time, whatever zone the device is set to.
 function when(value: string) {
   return new Date(value).toLocaleString("ru-RU", {
     day: "2-digit",
@@ -29,6 +36,7 @@ function when(value: string) {
     year: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
+    timeZone: "Europe/Prague",
   });
 }
 
@@ -57,20 +65,27 @@ export function GuestCashbackSheet({
   const [busy, setBusy] = useState(false);
   // A ref, not the state: a double tap must never credit twice.
   const busyRef = useRef(false);
+  // One id per operation, kept while the same one is retried: the server
+  // applies it once even if an answer was lost.
+  const opRef = useRef<{ key: string; id: string } | null>(null);
+  // Bumped to read the balance again (an operation's answer was lost).
+  const [reloads, setReloads] = useState(0);
 
   // The balance of the chosen venue; a late answer for a venue no longer shown is dropped.
   useEffect(() => {
     let current = true;
     void getAdminGuestCashback(guest.id, venue).then((r) => {
       if (!current) return;
-      if (r.ok) setData(r.data);
-      else setErr(r.error || "Не удалось загрузить кешбэк");
+      if (r.ok) {
+        setData(r.data);
+        setErr(null);
+      } else setErr(r.error || "Не удалось загрузить кешбэк");
       setLoading(false);
     });
     return () => {
       current = false;
     };
-  }, [guest.id, venue]);
+  }, [guest.id, venue, reloads]);
 
   const chooseVenue = (next: AdminCashbackVenue) => {
     if (next === venue) return;
@@ -91,20 +106,33 @@ export function GuestCashbackSheet({
     if (busyRef.current || !amountOk) return;
     busyRef.current = true;
     setBusy(true);
+    const why = reason.trim();
+    const key = [guest.id, venue, action, value, why].join("|");
+    if (opRef.current?.key !== key) opRef.current = { key, id: newDraftId() };
     const r = await adjustAdminGuestCashback(guest.id, {
       venue,
       action,
       amountCzk: value,
-      ...(reason.trim() ? { reason: reason.trim() } : {}),
+      ...(why ? { reason: why } : {}),
+      clientOpId: opRef.current.id,
     }).finally(() => {
       busyRef.current = false;
       setBusy(false);
     });
     setConfirm(null);
     if (!r.ok) {
+      if (isNoAnswer(r)) {
+        // It may have gone through: show the real balance and journal, so a
+        // second tap is a conscious one (the same one again is applied once).
+        setReloads((n) => n + 1);
+        onChanged();
+        push({ kind: "error", title: "Нет ответа от сервера", message: "Операция могла пройти — проверьте журнал" });
+        return;
+      }
       push({ kind: "error", title: "Не получилось", message: r.error });
       return;
     }
+    opRef.current = null;
     setData(r.data);
     setAmount("");
     setReason("");
@@ -119,7 +147,7 @@ export function GuestCashbackSheet({
   return (
     <div className="fixed inset-0 z-[90] flex items-end justify-center sm:items-center" role="dialog" aria-modal="true">
       <button type="button" aria-label="Закрыть" className="absolute inset-0 bg-black/60" onClick={onClose} />
-      <div className="relative flex max-h-[92dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[24px] border border-white/10 bg-[#0c0c11] sm:rounded-[24px]">
+      <div className="relative flex max-h-[92dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[24px] border border-white/10 bg-[#0c0c11] staff-sheet-bottom sm:rounded-[24px]">
         <div className="flex items-start justify-between gap-3 px-5 pb-3 pt-5">
           <div className="min-w-0">
             <div className="truncate text-base font-semibold text-white">{guest.name}</div>
@@ -134,7 +162,7 @@ export function GuestCashbackSheet({
           </button>
         </div>
 
-        <div className="flex-1 space-y-4 overflow-y-auto px-5 pb-5">
+        <div className="flex-1 space-y-4 overflow-y-auto overscroll-contain px-5">
           <div className="flex gap-1 rounded-2xl border border-white/10 bg-black/30 p-1">
             {VENUES.map((v) => (
               <button

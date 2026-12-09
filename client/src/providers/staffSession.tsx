@@ -37,9 +37,10 @@ export function StaffSessionProvider({ children }: { children: React.ReactNode }
   useEffect(() => {
     try {
       const raw = localStorage.getItem(KEY);
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- the saved login is read after mount (the server render has no storage)
       if (raw) setStaffState(JSON.parse(raw));
     } catch {
-      // ignore
+      // unreadable: signed out
     }
   }, []);
 

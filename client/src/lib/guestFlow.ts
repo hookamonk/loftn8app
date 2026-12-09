@@ -1,5 +1,7 @@
 "use client";
 
+import type { VenueSlug } from "@/lib/venue";
+
 const ANON_BYPASS_AUTH_ONCE_KEY = "loftn8AnonBypassAuthOnce";
 
 // Reading window.sessionStorage itself throws when storage is blocked (Safari
@@ -60,4 +62,45 @@ export function consumeVisitEnded(): VisitEnded | null {
   } catch {
     return null;
   }
+}
+
+// The last e-mail that signed in on this device: a returning guest whose
+// session expired gets «Sign in» with it filled in instead of «Register».
+// An explicit sign-out forgets it (a shared phone must not offer it to the next guest).
+const LAST_EMAIL_KEY = "loftn8LastGuestEmail";
+
+export function readLastEmail() {
+  try {
+    return window.localStorage.getItem(LAST_EMAIL_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function rememberEmail(value: string | null | undefined) {
+  try {
+    if (value) window.localStorage.setItem(LAST_EMAIL_KEY, value);
+  } catch {
+    // storage unavailable — nothing to remember
+  }
+}
+
+export function forgetLastEmail() {
+  try {
+    window.localStorage.removeItem(LAST_EMAIL_KEY);
+  } catch {
+    // storage unavailable — nothing to forget
+  }
+}
+
+/**
+ * Every table link (`/b/<venue>/t/<table>`, `/<venue>/tables/<table>`) opens
+ * the table through the one table page, `/t/<table>?v=<venue>`: the venue in
+ * the link is the only truth, nothing an older visit left on the phone.
+ * `guest=1` (menu without an account) is passed on.
+ */
+export function tableEntryHref(tableCode: string, venueSlug: VenueSlug, guest: boolean) {
+  const query = new URLSearchParams({ v: venueSlug });
+  if (guest) query.set("guest", "1");
+  return `/t/${encodeURIComponent(tableCode)}?${query.toString()}`;
 }

@@ -1,28 +1,21 @@
 "use client";
 
 import { useEffect } from "react";
-import { useParams, useRouter } from "next/navigation";
-import { resolveVenueSlug, setVenueSlug } from "@/lib/venue";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { tableEntryHref } from "@/lib/guestFlow";
+import { resolveVenueSlug } from "@/lib/venue";
 
+/** The table QR (`/b/<venue>/t/<table>`): opened by the one table page, `/t/<table>?v=<venue>`. */
 export default function BranchTableEntryPage() {
   const params = useParams<{ branchSlug: string; tableCode: string }>();
   const router = useRouter();
+  const searchParams = useSearchParams();
 
   useEffect(() => {
+    const venue = resolveVenueSlug(decodeURIComponent(params.branchSlug));
     const tableCode = decodeURIComponent(params.tableCode);
-    const resolved = resolveVenueSlug(decodeURIComponent(params.branchSlug));
-
-    if (!resolved) {
-      router.replace("/");
-      return;
-    }
-
-    // The venue printed in the QR is the only truth: store it at once and
-    // hand it to the table page in the link, so nothing remembered on the
-    // phone (an older visit to another venue) can replace it.
-    setVenueSlug(resolved);
-    router.replace(`/t/${encodeURIComponent(tableCode)}?v=${encodeURIComponent(resolved)}`);
-  }, [params.branchSlug, params.tableCode, router]);
+    router.replace(venue ? tableEntryHref(tableCode, venue, searchParams.get("guest") === "1") : "/");
+  }, [params.branchSlug, params.tableCode, router, searchParams]);
 
   return null;
 }

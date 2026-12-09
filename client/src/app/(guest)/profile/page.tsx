@@ -17,7 +17,7 @@ export default function ProfilePage() {
   // Signing out mid-order would detach the account from the bill (and from its
   // cashback), so it stays locked until the table is settled.
   const busyAtTable = Boolean(
-    (feed?.orderRequest && feed.orderRequest.status !== "DONE") ||
+    feed?.orderRequest ||
       (feed?.calls ?? []).some((call) => call.status === "NEW" || call.status === "ACKED") ||
       (feed?.payments ?? []).some((payment) => payment.status === "PENDING") ||
       (feed?.orders ?? []).some((order) => order.status !== "CANCELLED" && (order.items?.length ?? 0) > 0)

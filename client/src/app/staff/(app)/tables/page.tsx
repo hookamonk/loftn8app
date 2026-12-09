@@ -1,14 +1,23 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
-import { isNoShift, listActiveTables, openTable, type StaffActiveTable, type StaffFreeTable } from "@/lib/staffApi";
+import { useCallback, useState } from "react";
+import {
+  isNoAnswer,
+  isNoShift,
+  listActiveTables,
+  openTable,
+  type StaffActiveTable,
+  type StaffFreeTable,
+} from "@/lib/staffApi";
 import { usePolling } from "@/lib/usePolling";
+import { useLatestLoad } from "@/lib/useLatestLoad";
 import { useScreenRefresh } from "@/lib/staffScreenRefresh";
-import { subscribeStaffLiveSync } from "@/lib/staffLiveSync";
+import { emitStaffLiveSync } from "@/lib/staffLiveSync";
+import { clock } from "@/lib/shiftReportFormat";
 import { useStaffSession } from "@/providers/staffSession";
 import { useToast } from "@/providers/toast";
+import { OrderComposer } from "@/components/staff/OrderComposer";
 
 const card =
   "rounded-3xl border border-white/10 bg-white/[0.05] p-3.5";
@@ -27,86 +36,81 @@ function tableStatus(entry: StaffActiveTable) {
   return { key: "idle", label: "Активен", dot: "bg-emerald-400", ring: "border-emerald-400/30", chip: "bg-emerald-500/12 text-emerald-200/90", rank: 3 };
 }
 
-function formatTime(value?: string | null) {
-  if (!value) return "—";
-  return new Date(value).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
-
 export default function StaffTablesPage() {
-  const router = useRouter();
   const { push } = useToast();
   const [tables, setTables] = useState<StaffActiveTable[]>([]);
   const [freeTables, setFreeTables] = useState<StaffFreeTable[]>([]);
   const [openingId, setOpeningId] = useState<number | null>(null);
-  const [loading, setLoading] = useState(false);
+  // A free table just opened: its order screen, right over this board.
+  const [ordering, setOrdering] = useState<(StaffFreeTable & { sessionId: string }) | null>(null);
+  // Some answer came (the board, or "no shift").
+  const [loaded, setLoaded] = useState(false);
   const { staff } = useStaffSession();
   // Waiters and managers open a free table with one tap (guests who didn't
   // scan, pre-orders); a regular is added in the table card («+ Гость»).
   const canOpen = staff?.role === "WAITER" || staff?.role === "MANAGER" || staff?.role === "ADMIN";
+  // An error stays until the next answer that worked — it never blinks.
   const [err, setErr] = useState<string | null>(null);
-  const [last, setLast] = useState<number | null>(null);
+  // When the board was last read.
+  const [last, setLast] = useState<string | null>(null);
 
-  // A slower, older answer never overwrites a newer one.
-  const loadSeqRef = useRef(0);
-  const appliedSeqRef = useRef(0);
+  const latest = useLatestLoad();
 
-  const load = async (opts?: { silent?: boolean; fresh?: boolean }) => {
-    const silent = opts?.silent ?? false;
-    if (!silent) setLoading(true);
-    setErr(null);
+  const load = useCallback(
+    async (opts?: { fresh?: boolean }) => {
+      const seq = latest.begin();
+      const result = await listActiveTables(opts?.fresh ? { fresh: true } : undefined);
+      if (!latest.accept(seq)) return result;
 
-    const seq = ++loadSeqRef.current;
-    const result = await listActiveTables(opts?.fresh ? { fresh: true } : undefined);
+      // No open shift: no tables to show — empty board, no error.
+      if (isNoShift(result)) {
+        setLoaded(true);
+        setErr(null);
+        setTables([]);
+        setFreeTables([]);
+        return result;
+      }
 
-    if (!silent) setLoading(false);
-    if (seq < appliedSeqRef.current) return;
-    appliedSeqRef.current = seq;
+      if (!result.ok) {
+        setErr(result.error);
+        return result;
+      }
 
-    // No open shift: no tables to show — empty board, no error.
-    if (isNoShift(result)) {
-      setTables([]);
-      setFreeTables([]);
-      return;
-    }
-
-    if (!result.ok) {
-      setErr(result.error);
-      return;
-    }
-
-    setTables(result.data.tables);
-    setFreeTables(result.data.freeTables);
-    setLast(Date.now());
-  };
+      setLoaded(true);
+      setErr(null);
+      setTables(result.data.tables);
+      setFreeTables(result.data.freeTables);
+      setLast(new Date().toISOString());
+      return result;
+    },
+    [latest]
+  );
 
   const openFree = async (table: StaffFreeTable) => {
     if (openingId !== null) return;
     setOpeningId(table.id);
     const result = await openTable(table.id);
+    setOpeningId(null);
     if (!result.ok) {
-      setOpeningId(null);
       push({ kind: "error", title: "Стол не открылся", message: result.error });
       return;
     }
-    router.push(`/staff/tables/${table.id}`);
+    setOrdering({ ...table, sessionId: result.data.sessionId });
+    void load({ fresh: true });
   };
 
-  const { tick } = usePolling(() => load({ silent: true }), {
-    activeMs: 5000,
-    idleMs: 12000,
-    immediate: false,
-    enabled: true,
-  });
-
-  useEffect(() => {
-    void load({ silent: false });
-  }, []);
+  const { tick } = usePolling(
+    async () => {
+      const result = await load();
+      // No answer: the poll backs off until the server is back.
+      if (!result.ok && isNoAnswer(result)) throw new Error(result.error);
+    },
+    { activeMs: 5000, idleMs: 12000, maxBackoffMs: 15_000 }
+  );
 
   // Alerts and every change at any table: the shell refreshes this board
   // with fresh data, then sounds.
-  useScreenRefresh(() => load({ silent: true, fresh: true }));
-
-  useEffect(() => subscribeStaffLiveSync(() => void tick()), [tick]);
+  useScreenRefresh(() => load({ fresh: true }));
 
   // Surface the tables that need attention first.
   const sorted = [...tables].sort((a, b) => {
@@ -126,7 +130,7 @@ export default function StaffTablesPage() {
             <div className="mt-1.5 text-xs text-white/55">
               Активных: {tables.length}
               {attention > 0 ? ` • требуют внимания: ${attention}` : ""}
-              {last ? ` • ${new Date(last).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
+              {last ? ` • ${clock(last)}` : ""}
             </div>
           </div>
 
@@ -142,7 +146,7 @@ export default function StaffTablesPage() {
         ) : null}
       </div>
 
-      {loading ? <div className="mt-4 text-sm text-white/60">Загрузка…</div> : null}
+      {!loaded && !err ? <div className="mt-4 text-sm text-white/60">Загрузка…</div> : null}
 
       <div className="mt-4 grid grid-cols-2 gap-3">
         {sorted.map((entry) => {
@@ -181,11 +185,8 @@ export default function StaffTablesPage() {
                   ? entry.guests.length > 2
                     ? `${entry.guests.slice(0, 2).join(", ")} +${entry.guests.length - 2}`
                     : entry.guests.join(", ")
-                  : entry.session.user
-                  ? entry.session.user.name?.trim() || "Гость с аккаунтом"
                   : "Гость"}{" "}
-                ·{" "}
-                {formatTime(entry.lastActivityAt)}
+                · {clock(entry.lastActivityAt)}
               </div>
             </Link>
             </div>
@@ -193,11 +194,11 @@ export default function StaffTablesPage() {
         })}
       </div>
 
-      {!loading && tables.length === 0 ? (
+      {loaded && !err && tables.length === 0 ? (
         <div className={`${card} mt-4 text-sm text-white/60`}>Сейчас нет активных столов.</div>
       ) : null}
 
-      {/* Every other table: one tap opens it and its card comes up. */}
+      {/* Every other table: one tap opens it and the order screen comes up. */}
       {canOpen && freeTables.length > 0 ? (
         <div className="mt-5">
           <div className="mb-2 px-1 text-xs font-semibold text-white/45">Свободные · {freeTables.length}</div>
@@ -217,6 +218,20 @@ export default function StaffTablesPage() {
         </div>
       ) : null}
 
+      {ordering ? (
+        <OrderComposer
+          open
+          tableId={ordering.id}
+          tableCode={ordering.code}
+          sessionId={ordering.sessionId}
+          onClose={() => setOrdering(null)}
+          onSaved={() => {
+            setOrdering(null);
+            emitStaffLiveSync("order-created");
+            void load({ fresh: true });
+          }}
+        />
+      ) : null}
     </div>
   );
 }

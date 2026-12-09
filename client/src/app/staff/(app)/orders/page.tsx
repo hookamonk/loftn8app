@@ -1,9 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   connectOrderRequest,
   dismissOrderRequest,
+  isNoAnswer,
   isNoShift,
   listOrderRequests,
   listTickets,
@@ -16,79 +17,88 @@ import {
 import type { StaffRole } from "@/providers/staffSession";
 import { useStaffSession } from "@/providers/staffSession";
 import { usePolling } from "@/lib/usePolling";
+import { useLatestLoad } from "@/lib/useLatestLoad";
 import { useToast } from "@/providers/toast";
 import { useScreenRefresh } from "@/lib/staffScreenRefresh";
-import { emitStaffLiveSync, subscribeStaffLiveSync } from "@/lib/staffLiveSync";
+import { emitStaffLiveSync } from "@/lib/staffLiveSync";
 import { WaitBadge, TONE_BORDER, waitInfo } from "@/lib/staffQueue";
-import { canCancelItems, canDeliver, canPrepare, canTakeOrderRequests } from "@/lib/staffRoles";
+import { canCancelItems, canPrepare, canTakeOrderRequests, isBeingMade, waitsForAccept } from "@/lib/staffRoles";
 import { OrderComposer } from "@/components/staff/OrderComposer";
 import { TicketCard } from "@/components/staff/TicketCard";
 import { CancelItemSheet, type CancelTarget } from "@/components/staff/CancelItemSheet";
 import { EtaSheet, type EtaTarget } from "@/components/staff/EtaSheet";
+import { TicketHistorySheet } from "@/components/staff/TicketHistorySheet";
 
 /**
  * Everything about orders on one screen, most urgent first, one button per card:
  *
- *   Официант    К выдаче («Выдано») → Заявки гостей → Готовится (только статус)
- *   Кальянщик   Новые («Принять») → К выдаче («Выдано») → Готовится («Готово»)
- *   Менеджер    Заявки → Не приняты → Готовится → К выдаче → Выданы; ✕ = отмена
+ *   Официант    Готово · несите → Заявки гостей → Готовится (только статус)
+ *   Кальянщик   Готовится («Готово» сразу, без «Принять») → Отменены; «История смены»
+ *   Менеджер    Заявки → Не приняты (кухня) → Готовится → Готово; ✕ = отмена
  *
- * «По готовности» (kitchen): what is ready shows under «К выдаче» on its own
- * card («Выдано» carries out just that), the rest stays under «Готовится».
+ * Only the kitchen has «Принять» (see needsAccept): a new bar or hookah
+ * ticket is already being made and shows «Готово».
+ *
+ * «Готово» at the station means made and on its way: the waiter gets a push
+ * and sees it under «Готово · несите» for a few minutes — nothing to press.
+ * «По готовности» (kitchen): the dishes ready so far show there on their own
+ * card, the rest stays under «Готовится».
  */
 
 const ACTION_LABEL: Record<TicketAction, string> = {
   accept: "Принять",
   ready: "Готово",
-  served: "Выдано",
 };
 
 function nextAction(role: StaffRole | undefined, ticket: StationTicket, block: string): TicketAction | null {
-  // «К выдаче»: carry out (a «по готовности» ticket: what is ready now).
-  if (block === "ready") return canDeliver(role, ticket.station) ? "served" : null;
-  if (ticket.status === "NEW") return canPrepare(role, ticket.station) ? "accept" : null;
-  if (ticket.status === "ACCEPTED") return canPrepare(role, ticket.station) ? "ready" : null;
-  if (ticket.status === "READY") return canDeliver(role, ticket.station) ? "served" : null;
+  if (block === "ready" || !canPrepare(role, ticket.station)) return null;
+  if (waitsForAccept(ticket)) return "accept";
+  if (isBeingMade(ticket)) return "ready";
   return null;
 }
 
-/** Something to carry out: the whole ticket, or the ready dishes of a «по готовности» one. */
-function carryable(ticket: StationTicket) {
-  if (ticket.status === "READY") return true;
-  return !!ticket.byReadiness && ticket.status === "ACCEPTED" && ticket.items.some((item) => item.readyAt && !item.servedAt);
+const time = (iso: string | null | undefined) => (iso ? new Date(iso).getTime() : 0);
+
+/** When it was ready (a «по готовности» ticket: its latest dish). */
+function readyTime(ticket: StationTicket) {
+  const latest = ticket.items.reduce((max, item) => Math.max(max, time(item.readyAt)), 0);
+  return latest || time(ticket.readyAt);
 }
 
-/** When it became ready to carry out (a «по готовности» ticket: its latest dish). */
-function readySince(ticket: StationTicket) {
-  const latest = ticket.items.reduce((max, item) => Math.max(max, item.readyAt ? new Date(item.readyAt).getTime() : 0), 0);
-  return latest || new Date(ticket.readyAt ?? ticket.createdAt).getTime();
-}
-
-const byTime = (field: "createdAt" | "readyAt") => (a: StationTicket, b: StationTicket) =>
-  field === "readyAt"
-    ? readySince(a) - readySince(b)
-    : new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+const byCreated = (a: StationTicket, b: StationTicket) => time(a.createdAt) - time(b.createdAt);
+const byReady = (a: StationTicket, b: StationTicket) => readyTime(a) - readyTime(b);
 
 type Block = { kind: "tickets"; key: string; title: string; tickets: StationTicket[] } | { kind: "requests" };
 
-function layoutFor(role: StaffRole | undefined, tickets: StationTicket[]): Block[] {
+/** `readySince`: what was ready after it is still on its way to the table. */
+function layoutFor(role: StaffRole | undefined, tickets: StationTicket[], readySince: string | null): Block[] {
   const of = (status: StationTicket["status"]) => tickets.filter((ticket) => ticket.status === status);
-  const fresh = of("NEW").sort(byTime("createdAt"));
-  const cooking = of("ACCEPTED").sort(byTime("createdAt"));
-  const ready = tickets.filter(carryable).sort(byTime("readyAt"));
+  const fresh = tickets.filter(waitsForAccept).sort(byCreated);
+  const cooking = tickets.filter(isBeingMade).sort(byCreated);
+  const since = time(readySince);
+  // The server lists only what was ready since then: done tickets, and the
+  // ready dishes of a «по готовности» one that is still cooking.
+  const ready = tickets
+    .filter(
+      (ticket) =>
+        ticket.status === "SERVED" ||
+        (!!ticket.byReadiness &&
+          ticket.status === "ACCEPTED" &&
+          !!readySince &&
+          ticket.items.some((item) => item.readyAt && time(item.readyAt) >= since))
+    )
+    .sort(byReady);
 
   if (role === "WAITER") {
     return [
-      { kind: "tickets", key: "ready", title: "К выдаче", tickets: ready },
+      { kind: "tickets", key: "ready", title: "Готово · несите", tickets: ready },
       { kind: "requests" },
-      { kind: "tickets", key: "cooking", title: "Готовится", tickets: [...fresh, ...cooking].sort(byTime("createdAt")) },
+      { kind: "tickets", key: "cooking", title: "Готовится", tickets: [...fresh, ...cooking].sort(byCreated) },
     ];
   }
 
   if (role === "HOOKAH") {
     return [
-      { kind: "tickets", key: "new", title: "Новые", tickets: fresh },
-      { kind: "tickets", key: "ready", title: "К выдаче", tickets: ready },
       { kind: "tickets", key: "cooking", title: "Готовится", tickets: cooking },
       { kind: "tickets", key: "cancelled", title: "Отменены", tickets: of("CANCELLED") },
     ];
@@ -98,7 +108,7 @@ function layoutFor(role: StaffRole | undefined, tickets: StationTicket[]): Block
     { kind: "requests" },
     { kind: "tickets", key: "new", title: "Не приняты", tickets: fresh },
     { kind: "tickets", key: "cooking", title: "Готовится", tickets: cooking },
-    { kind: "tickets", key: "ready", title: "К выдаче", tickets: ready },
+    { kind: "tickets", key: "ready", title: "Готово", tickets: ready },
   ];
 }
 
@@ -106,7 +116,6 @@ type ComposerTarget = {
   tableId: number;
   tableCode: string;
   sessionId: string;
-  requestId: string;
 };
 
 const sectionTitle = "px-1 text-[11px] font-semibold uppercase tracking-[0.16em] text-white/45";
@@ -120,8 +129,9 @@ export default function StaffOrdersPage() {
 
   const [requests, setRequests] = useState<StaffOrderRequest[]>([]);
   const [tickets, setTickets] = useState<StationTicket[]>([]);
-  const [served, setServed] = useState<StationTicket[] | null>(null);
-  const [showServed, setShowServed] = useState(false);
+  const [readySince, setReadySince] = useState<string | null>(null);
+  // The hookah master's «История смены» (the floor has its own «История» tab).
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -137,20 +147,16 @@ export default function StaffOrdersPage() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // A slower, older answer never overwrites a newer one.
-  const loadSeqRef = useRef(0);
-  const appliedSeqRef = useRef(0);
+  const latest = useLatestLoad();
 
   const load = useCallback(async (opts?: { fresh?: boolean }) => {
-    const seq = ++loadSeqRef.current;
+    const seq = latest.begin();
     const fetchOpts = opts?.fresh ? { fresh: true } : undefined;
-    const [requestsResult, ticketsResult, servedResult] = await Promise.all([
+    const [requestsResult, ticketsResult] = await Promise.all([
       takesRequests ? listOrderRequests(fetchOpts) : Promise.resolve(null),
       listTickets("active", fetchOpts),
-      showServed ? listTickets("served", fetchOpts) : Promise.resolve(null),
     ]);
-    if (seq < appliedSeqRef.current) return;
-    appliedSeqRef.current = seq;
+    if (!latest.accept(seq)) return ticketsResult;
 
     setLoaded(true);
 
@@ -161,29 +167,27 @@ export default function StaffOrdersPage() {
         setTickets([]);
         setRequests([]);
       }
-      return;
+      return ticketsResult;
     }
 
     setErr(null);
     setTickets(ticketsResult.data.tickets);
+    setReadySince(ticketsResult.data.readySince);
     if (requestsResult?.ok) setRequests(requestsResult.data.requests);
-    if (servedResult?.ok) setServed(servedResult.data.tickets);
-  }, [takesRequests, showServed]);
+    return ticketsResult;
+  }, [takesRequests, latest]);
 
-  const { tick } = usePolling(() => load(), {
-    activeMs: 8000,
-    idleMs: 20000,
-    immediate: false,
-    enabled: !!staff,
-  });
-
-  useEffect(() => {
-    if (staff) void load();
-  }, [staff, load]);
+  usePolling(
+    async () => {
+      const result = await load();
+      // No answer: the poll backs off until the server is back.
+      if (!result.ok && isNoAnswer(result)) throw new Error(result.error);
+    },
+    { activeMs: 8000, idleMs: 20000, maxBackoffMs: 15_000, enabled: !!staff }
+  );
 
   // Alerts: the shell refreshes this screen with fresh data, then sounds.
   useScreenRefresh(() => load({ fresh: true }), !!staff);
-  useEffect(() => subscribeStaffLiveSync(() => void tick()), [tick]);
 
   const run = async (ticket: StationTicket, action: TicketAction) => {
     setBusyId(ticket.id);
@@ -244,17 +248,18 @@ export default function StaffOrdersPage() {
 
   const ticketCard = (ticket: StationTicket, block = "") => {
     const action = nextAction(role, ticket, block);
-    const deliverOnly = block === "ready" && !!ticket.byReadiness;
+    const readyBlock = block === "ready";
     return (
       <TicketCard
         key={`${block}:${ticket.id}`}
         ticket={ticket}
         now={now}
         showStation={role !== "HOOKAH"}
-        showStatus={!action}
-        deliverOnly={deliverOnly}
+        // Under «Готово» the heading says it all.
+        showStatus={!action && !readyBlock}
+        readySince={readyBlock ? readySince : null}
         onItemReady={
-          ticket.byReadiness && block !== "ready" && canPrepare(role, ticket.station)
+          ticket.byReadiness && !readyBlock && canPrepare(role, ticket.station)
             ? (line) => void readyItem(ticket, line.id)
             : undefined
         }
@@ -284,8 +289,8 @@ export default function StaffOrdersPage() {
         // Whoever prepares it (manager, hookah master for hookahs) may set the
         // ready time; the waiter only sees it.
         onEta={
-          // Not on a «К выдаче» card: that part is already done.
-          block !== "ready" && canPrepare(role, ticket.station)
+          // Not on a «Готово» card: that part is already done.
+          !readyBlock && canPrepare(role, ticket.station)
             ? () =>
                 setEtaTarget({ ticketId: ticket.id, tableCode: ticket.table.code, current: ticket.etaMinutes ?? null })
             : undefined
@@ -294,7 +299,7 @@ export default function StaffOrdersPage() {
     );
   };
 
-  const blocks = layoutFor(role, tickets);
+  const blocks = layoutFor(role, tickets, readySince);
   const nothing = loaded && !err && tickets.length === 0 && (!takesRequests || requests.length === 0);
 
   return (
@@ -347,7 +352,6 @@ export default function StaffOrdersPage() {
                               tableId: request.table.id,
                               tableCode: request.table.code,
                               sessionId: request.session.id,
-                              requestId: request.id,
                             })
                           }
                         >
@@ -389,25 +393,17 @@ export default function StaffOrdersPage() {
         );
       })}
 
-      {isManager && loaded ? (
-        <section className="space-y-2">
-          <button
-            type="button"
-            onClick={() => {
-              setShowServed((value) => !value);
-              if (showServed) setServed(null);
-            }}
-            className="h-11 w-full rounded-xl border border-white/10 text-sm font-semibold text-white/70"
-          >
-            {showServed ? "Скрыть выданные" : "Выданные за смену"}
-          </button>
-          {showServed && served
-            ? served.length
-              ? served.map((ticket) => ticketCard(ticket, "served"))
-              : <div className="px-1 text-sm text-white/50">Пока ничего не выдано.</div>
-            : null}
-        </section>
+      {role === "HOOKAH" && loaded && !err ? (
+        <button
+          type="button"
+          onClick={() => setHistoryOpen(true)}
+          className="h-11 w-full rounded-xl border border-white/10 text-sm font-semibold text-white/70"
+        >
+          История смены
+        </button>
       ) : null}
+
+      {historyOpen ? <TicketHistorySheet onClose={() => setHistoryOpen(false)} /> : null}
 
       {composer ? (
         <OrderComposer
@@ -415,7 +411,6 @@ export default function StaffOrdersPage() {
           tableId={composer.tableId}
           tableCode={composer.tableCode}
           sessionId={composer.sessionId}
-          requestId={composer.requestId}
           onClose={() => setComposer(null)}
           onSaved={async () => {
             setComposer(null);

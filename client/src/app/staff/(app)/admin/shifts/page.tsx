@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ADMIN_VENUES_WITH_ALL, listShiftReports, type AdminVenueScope, type ShiftSummaryRow } from "@/lib/staffApi";
 import { useStaffSession } from "@/providers/staffSession";
 import { ShiftReportList } from "@/components/staff/ShiftReportList";
@@ -8,18 +8,20 @@ import { money } from "@/lib/shiftReportFormat";
 
 /** Admin: every venue's shifts with card / cash totals; tap a shift for its full report. */
 
-const VENUES = ADMIN_VENUES_WITH_ALL;
-
 export default function AdminShiftsPage() {
   const { staff } = useStaffSession();
   const [venue, setVenue] = useState<AdminVenueScope>("all");
   const [shifts, setShifts] = useState<ShiftSummaryRow[] | null>(null);
   const [failed, setFailed] = useState(false);
+  // Venues tapped quickly: a slower answer for an older one never shows.
+  const loadSeqRef = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setShifts(null);
     setFailed(false);
     const r = await listShiftReports(venue);
+    if (seq !== loadSeqRef.current) return;
     if (!r.ok) {
       setFailed(true);
       return;
@@ -28,6 +30,7 @@ export default function AdminShiftsPage() {
   }, [venue]);
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- loads on every venue change; stale answers are dropped
     void load();
   }, [load]);
 
@@ -41,7 +44,7 @@ export default function AdminShiftsPage() {
   return (
     <div className="mx-auto max-w-2xl space-y-3">
       <div className="flex flex-wrap gap-2">
-        {VENUES.map((v) => (
+        {ADMIN_VENUES_WITH_ALL.map((v) => (
           <button
             key={v.key}
             onClick={() => setVenue(v.key)}

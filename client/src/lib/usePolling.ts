@@ -4,13 +4,21 @@ import { useCallback, useEffect, useRef } from "react";
 
 type PollingOptions = {
   enabled?: boolean;
-  activeMs?: number; // когда вкладка видима + онлайн
-  idleMs?: number;   // когда вкладка скрыта или офлайн
+  activeMs?: number; // the screen is visible and online
+  idleMs?: number; // hidden or offline
   immediate?: boolean;
-  jitterMs?: number; // небольшой рандом, чтобы не было "шипов" запросов
-  maxBackoffMs?: number; // потолок паузы, пока опрос падает (по умолчанию 60 с)
+  jitterMs?: number; // a little randomness, so devices don't poll in lockstep
+  maxBackoffMs?: number; // the longest pause while the poll keeps failing (default 60 s)
 };
 
+// Coming back to the app fires both visibilitychange and focus: one refresh.
+const WAKE_DEDUPE_MS = 2000;
+
+/**
+ * Calls `fn` every `activeMs` (`idleMs` while hidden or offline), at once when
+ * the screen comes back, and on `tick()`. A `fn` that throws counts as a failed
+ * poll: the pause grows (up to `maxBackoffMs`) until one succeeds.
+ */
 export function usePolling(
   fn: () => Promise<void> | void,
   opts: PollingOptions = {}
@@ -135,25 +143,26 @@ export function usePolling(
     if (immediate) void tick();
     else schedule(activeMs);
 
-    const onVis = () => {
-      // как только вернулись во вкладку — сразу подтянуть
-      if (document.visibilityState === "visible") void tick();
+    // Back on screen (another app, screen lock, another window): fresh data at once.
+    const onWake = () => {
+      if (document.visibilityState !== "visible") return;
+      if (Date.now() - lastTickAtRef.current < WAKE_DEDUPE_MS) return;
+      void tick();
     };
-    const onFocus = () => void tick();
     const onOnline = () => void tick();
 
-    document.addEventListener("visibilitychange", onVis);
-    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onWake);
+    window.addEventListener("focus", onWake);
     window.addEventListener("online", onOnline);
 
     return () => {
       aliveRef.current = false;
       clear();
-      document.removeEventListener("visibilitychange", onVis);
-      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onWake);
+      window.removeEventListener("focus", onWake);
       window.removeEventListener("online", onOnline);
     };
   }, [enabled, activeMs, idleMs, immediate, tick, schedule, clear]);
 
-  return { tick, isRunning: enabled, stop: clear };
+  return { tick };
 }

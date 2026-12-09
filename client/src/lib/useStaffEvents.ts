@@ -5,7 +5,7 @@ import type { StaffAlertKind } from "@/lib/staffAlerts";
 import type { MenuSection } from "@/types";
 import { getStaffDeviceId } from "@/lib/staffDevice";
 
-export type StaffRealtimeEvent = {
+type StaffRealtimeEvent = {
   kind: StaffAlertKind | "DATA_CHANGED";
   venueId: number;
   at: number;
@@ -50,6 +50,9 @@ let pingSeen = false;
 let hiddenAt = 0;
 let watchdog: number | null = null;
 let lifecycleBound = false;
+// The line was down since the last `ready`: events sent meanwhile never
+// arrived, so the screens reload once it is back.
+let missedSinceReady = false;
 
 function restart() {
   if (listeners.size === 0) return;
@@ -70,10 +73,15 @@ function onVisibility() {
   }
   const wasHidden = hiddenAt;
   hiddenAt = 0;
-  if (wasHidden && Date.now() - wasHidden >= RESUME_RECONNECT_MS) restart();
+  if (wasHidden && Date.now() - wasHidden >= RESUME_RECONNECT_MS) {
+    // Back on screen, the screens reload by themselves: no second reload.
+    missedSinceReady = false;
+    restart();
+  }
 }
 
 function onOnline() {
+  missedSinceReady = true;
   restart();
 }
 
@@ -84,7 +92,10 @@ function bindLifecycle() {
   window.addEventListener("online", onOnline);
   watchdog = window.setInterval(() => {
     if (!es || !pingSeen || document.visibilityState !== "visible") return;
-    if (Date.now() - lastFrameAt > SILENT_LIMIT_MS) restart();
+    if (Date.now() - lastFrameAt > SILENT_LIMIT_MS) {
+      missedSinceReady = true;
+      restart();
+    }
   }, 10_000);
 }
 
@@ -97,20 +108,22 @@ function unbindLifecycle() {
   watchdog = null;
 }
 
+function dispatch(event: StaffRealtimeEvent) {
+  for (const listener of listeners) {
+    try {
+      listener(event);
+    } catch {
+      // one bad listener must not break the others
+    }
+  }
+}
+
 function handleFrame(ev: MessageEvent) {
   attempts = 0;
   lastFrameAt = Date.now();
   try {
     const data = JSON.parse(ev.data) as StaffRealtimeEvent;
-    if (data && typeof data.kind === "string") {
-      for (const listener of listeners) {
-        try {
-          listener(data);
-        } catch {
-          // one bad listener must not break the others
-        }
-      }
-    }
+    if (data && typeof data.kind === "string") dispatch(data);
   } catch {
     // ignore malformed frame
   }
@@ -137,6 +150,10 @@ function connect() {
   es.addEventListener("ready", () => {
     attempts = 0;
     lastFrameAt = Date.now();
+    if (missedSinceReady) {
+      missedSinceReady = false;
+      dispatch({ kind: "DATA_CHANGED", venueId: 0, at: Date.now() });
+    }
   });
   es.addEventListener("ping", () => {
     pingSeen = true;
@@ -147,6 +164,7 @@ function connect() {
     lastFrameAt = Date.now();
   };
   es.onerror = () => {
+    missedSinceReady = true;
     // If the browser gave up (CLOSED), reconnect manually with backoff.
     // While it's still CONNECTING/OPEN, let EventSource retry on its own.
     if (es && es.readyState === EventSource.CLOSED) {
@@ -166,6 +184,7 @@ function teardownIfIdle() {
   es?.close();
   es = null;
   attempts = 0;
+  missedSinceReady = false;
   unbindLifecycle();
 }
 
@@ -174,8 +193,11 @@ export function useStaffEvents(
   opts?: { enabled?: boolean }
 ) {
   const enabled = opts?.enabled ?? true;
+  // Always the latest handler, without reconnecting when it changes.
   const onRef = useRef(onEvent);
-  onRef.current = onEvent;
+  useEffect(() => {
+    onRef.current = onEvent;
+  });
 
   useEffect(() => {
     if (!enabled) return;

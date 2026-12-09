@@ -19,12 +19,71 @@ type ApiErr = { ok: false; error: string; status: number; code?: string };
 export type ApiResult<T> = ApiOk<T> | ApiErr;
 
 /** No answer at all (offline, server down): staff screens show `error` as is. */
-export const NETWORK_ERR: ApiErr = {
+const NETWORK_ERR: ApiErr = {
   ok: false,
   error: "Нет связи с сервером. Проверьте интернет и попробуйте ещё раз.",
   status: 0,
   code: "NETWORK_ERROR",
 };
+
+// The server's English texts, in Russian for the staff screens (its Russian
+// texts are shown as they are — they name the table or the dish).
+const STAFF_ERROR_TEXT: Record<string, string> = {
+  AUTH_REQUIRED: "Нужно войти заново.",
+  STAFF_AUTH_REQUIRED: "Нужно войти заново.",
+  STAFF_INVALID: "Нужно войти заново.",
+  SESSION_INVALID: "Нужно войти заново.",
+  STAFF_LOGIN_FAILED: "Неверный логин или пароль.",
+  STAFF_BRANCH_MISMATCH: "Аккаунт другой точки — войдите заново.",
+  INVALID_BRANCH: "Неизвестная точка — войдите заново.",
+  FORBIDDEN: "Недоступно для этого аккаунта.",
+  STAFF_FORBIDDEN: "Недоступно для этого аккаунта.",
+  SHIFT_NOT_OPEN: "Смена не открыта.",
+  SHIFT_ALREADY_OPEN: "Смена уже открыта.",
+  SHIFT_ALREADY_CLOSED: "Смена уже закрыта.",
+  SHIFT_NOT_FOUND: "Смена не найдена.",
+  TABLE_NOT_FOUND: "Стол не найден.",
+  TABLE_ID_INVALID: "Стол не найден.",
+  SESSION_NOT_FOUND: "Стол уже закрыт — откройте его заново.",
+  TABLE_SESSION_NOT_FOUND: "Стол уже закрыт.",
+  MENU_ITEM_INVALID: "Часть позиций больше не в меню — уберите их и отправьте снова.",
+  PAYMENT_NOT_FOUND: "Счёт не найден — обновите стол.",
+  PAYMENT_NOT_PENDING: "Счёт уже подтверждён или отменён — обновите стол.",
+  NOTHING_TO_PAY: "Всё уже оплачено.",
+  BILL_CHANGED: "Счёт изменился — обновите стол.",
+  CALL_NOT_FOUND: "Вызов не найден — обновите экран.",
+  CALL_STATUS_INVALID: "Вызов уже обработан.",
+  REQUEST_NOT_FOUND: "Заявка не найдена — обновите экран.",
+  ITEM_NOT_FOUND: "Позиция не найдена.",
+  CATEGORY_NOT_FOUND: "Категория не найдена.",
+  CATEGORY_NOT_EMPTY: "Сначала перенесите или удалите позиции этой категории.",
+  INVALID_CATEGORY: "Категория не из этой точки.",
+  VENUE_NOT_FOUND: "Точка не найдена.",
+  INVALID_VENUE: "Точка не найдена.",
+  VENUE_REQUIRED: "Выберите точку.",
+  PUSH_ENDPOINT_INVALID: "Этот браузер не поддерживает уведомления.",
+  VAPID_NOT_CONFIGURED: "Уведомления не настроены на сервере.",
+  RATE_LIMITED: "Слишком много запросов — подождите немного.",
+};
+
+/** What a staff screen shows for a refused request: always Russian. */
+function staffErrorText(code: string | undefined, message: string, status: number) {
+  if (/[а-яё]/i.test(message)) return message;
+  if (code && STAFF_ERROR_TEXT[code]) return STAFF_ERROR_TEXT[code];
+  if (status === 401) return STAFF_ERROR_TEXT.AUTH_REQUIRED;
+  if (status === 403) return STAFF_ERROR_TEXT.FORBIDDEN;
+  if (status === 404) return "Не найдено — обновите экран.";
+  if (status === 409) return "Данные изменились — обновите экран.";
+  if (status === 429) return STAFF_ERROR_TEXT.RATE_LIMITED;
+  if (status >= 500) return "Ошибка сервера. Попробуйте ещё раз.";
+  return "Неверные данные — обновите экран и попробуйте ещё раз.";
+}
+
+/**
+ * No answer, or the server broke: a write may have gone through before the
+ * answer was lost — the screen must not say "nothing happened".
+ */
+export const isNoAnswer = (r: { status: number }) => r.status === 0 || r.status >= 500;
 
 /**
  * Fired once when the staff login is gone (any staff endpoint but the login
@@ -156,17 +215,18 @@ async function performFetchJson<T>(
       });
 
       const text = await res.text();
-      let json: any = null;
+      let json: unknown = null;
 
       try {
         json = text ? JSON.parse(text) : null;
       } catch {
-        // ignore
+        // not JSON (a proxy's error page): handled by its status below
       }
 
       if (!res.ok) {
-        const msg = (json && (json.message || json.error)) || `HTTP_${res.status}`;
-        const code = json && typeof json.error === "string" ? (json.error as string) : undefined;
+        const body = (json && typeof json === "object" ? json : {}) as { error?: unknown; message?: unknown };
+        const code = typeof body.error === "string" ? body.error : undefined;
+        const message = typeof body.message === "string" ? body.message : "";
 
         if (attempt < maxAttempts && RETRYABLE_STATUS.has(res.status)) {
           await sleep(retryDelay(attempt));
@@ -175,7 +235,12 @@ async function performFetchJson<T>(
 
         if (res.status === 401 && !path.startsWith("/staff/auth/login")) notifyStaffUnauthorized();
 
-        return { ok: false, error: msg, status: res.status, ...(code ? { code } : {}) };
+        return {
+          ok: false,
+          error: staffErrorText(code, message, res.status),
+          status: res.status,
+          ...(code ? { code } : {}),
+        };
       }
 
       markBackendWarm();
@@ -195,26 +260,10 @@ async function performFetchJson<T>(
   return NETWORK_ERR;
 }
 
-async function tryPaths<T>(paths: string[], init?: RequestInit, opts?: FetchOpts): Promise<ApiResult<T>> {
-  let last: ApiResult<T> | null = null;
-
-  for (const p of paths) {
-    const r = await fetchJson<T>(p, init, opts);
-    last = r;
-    if (r.ok) return r;
-    if (!r.ok && r.status !== 404) return r;
-  }
-
-  return last ?? { ok: false, error: "HTTP_404", status: 404 };
-}
-
 // AUTH
-export async function staffLogin(
-  username: string,
-  password: string,
-  venueSlug?: string
-): Promise<ApiResult<{ staff: StaffSession }>> {
-  const r = await tryPaths<{
+/** The account decides the venue: the answer says which one. */
+export async function staffLogin(username: string, password: string): Promise<ApiResult<{ staff: StaffSession }>> {
+  const r = await fetchJson<{
     ok: true;
     staff: {
       id: string;
@@ -224,9 +273,9 @@ export async function staffLogin(
       venueName?: string;
       username: string;
     };
-  }>(["/staff/auth/login"], {
+  }>("/staff/auth/login", {
     method: "POST",
-    body: JSON.stringify({ username, password, venueSlug: venueSlug ?? getStaffVenueSlug() }),
+    body: JSON.stringify({ username, password }),
   });
 
   if (!r.ok) return r;
@@ -234,7 +283,7 @@ export async function staffLogin(
 }
 
 export async function getStaffMe(opts?: FetchOpts): Promise<ApiResult<{ staff: StaffSession }>> {
-  const r = await tryPaths<{
+  const r = await fetchJson<{
     ok: true;
     staff:
       | {
@@ -247,7 +296,7 @@ export async function getStaffMe(opts?: FetchOpts): Promise<ApiResult<{ staff: S
         }
       | null;
   }>(
-    ["/staff/auth/me"],
+    "/staff/auth/me",
     {
       method: "GET",
     },
@@ -255,19 +304,19 @@ export async function getStaffMe(opts?: FetchOpts): Promise<ApiResult<{ staff: S
   );
 
   if (!r.ok) return r;
-  if (!r.data.staff) return { ok: false, error: "STAFF_UNAUTH", status: 401 };
+  if (!r.data.staff) return { ok: false, error: STAFF_ERROR_TEXT.AUTH_REQUIRED, status: 401, code: "STAFF_UNAUTH" };
 
   return { ok: true, data: { staff: r.data.staff } };
 }
 
 export async function staffLogout(): Promise<ApiResult<{ ok: true }>> {
-  return tryPaths<{ ok: true }>(["/staff/auth/logout"], {
+  return fetchJson<{ ok: true }>("/staff/auth/logout", {
     method: "POST",
   });
 }
 
 // SHIFT
-export type ShiftParticipant = {
+type ShiftParticipant = {
   id: string;
   staffId: string;
   role: StaffRole;
@@ -291,25 +340,25 @@ export type ActiveShift = {
 };
 
 export async function getCurrentShift(): Promise<ApiResult<{ shift: ActiveShift | null }>> {
-  return tryPaths<{ ok: true; shift: ActiveShift | null }>(["/staff/shift/current"], {
+  return fetchJson<{ ok: true; shift: ActiveShift | null }>("/staff/shift/current", {
     method: "GET",
   }).then((r) => (r.ok ? { ok: true, data: { shift: r.data.shift } } : r));
 }
 
 export async function openShift(): Promise<ApiResult<{ shift: ActiveShift }>> {
-  return tryPaths<{ ok: true; shift: ActiveShift }>(["/staff/shift/open"], {
+  return fetchJson<{ ok: true; shift: ActiveShift }>("/staff/shift/open", {
     method: "POST",
   }).then((r) => (r.ok ? { ok: true, data: { shift: r.data.shift } } : r));
 }
 
 export async function joinShift(): Promise<ApiResult<{ shiftId: string }>> {
-  return tryPaths<{ ok: true; shiftId: string }>(["/staff/shift/join"], {
+  return fetchJson<{ ok: true; shiftId: string }>("/staff/shift/join", {
     method: "POST",
   }).then((r) => (r.ok ? { ok: true, data: { shiftId: r.data.shiftId } } : r));
 }
 
 export async function closeShift(): Promise<ApiResult<{ shiftId: string; closedAt: string }>> {
-  return tryPaths<{ ok: true; shiftId: string; closedAt: string }>(["/staff/shift/close"], {
+  return fetchJson<{ ok: true; shiftId: string; closedAt: string }>("/staff/shift/close", {
     method: "POST",
   }).then((r) =>
     r.ok ? { ok: true, data: { shiftId: r.data.shiftId, closedAt: r.data.closedAt } } : r
@@ -322,8 +371,6 @@ export type StaffOpenAlert = { tag: string; kind: string; tableCode: string; sta
 
 export type StaffSummary = {
   newOrders: number;
-  ticketsToAccept?: number;
-  ticketsToDeliver?: number;
   newCalls: number;
   pendingPayments: number;
   alerts?: StaffOpenAlert[];
@@ -334,17 +381,15 @@ export type StaffSummary = {
 };
 
 export async function getStaffSummary(opts?: FetchOpts): Promise<ApiResult<StaffSummary>> {
-  const r = await tryPaths<{
+  const r = await fetchJson<{
     ok: true;
     shift?: { id: string; openedAt: string };
     newOrders: number;
-    ticketsToAccept?: number;
-    ticketsToDeliver?: number;
     newCalls: number;
     pendingPayments: number;
     alerts?: StaffOpenAlert[];
   }>(
-    ["/staff/dashboard/summary"],
+    "/staff/dashboard/summary",
     { method: "GET" },
     { timeoutMs: LIST_TIMEOUT_MS, ...opts }
   );
@@ -356,8 +401,6 @@ export async function getStaffSummary(opts?: FetchOpts): Promise<ApiResult<Staff
     data: {
       shift: r.data.shift,
       newOrders: r.data.newOrders,
-      ticketsToAccept: r.data.ticketsToAccept,
-      ticketsToDeliver: r.data.ticketsToDeliver,
       newCalls: r.data.newCalls,
       pendingPayments: r.data.pendingPayments,
       alerts: r.data.alerts,
@@ -365,10 +408,8 @@ export async function getStaffSummary(opts?: FetchOpts): Promise<ApiResult<Staff
   };
 }
 
-export type OrderStatus = "NEW" | "ACCEPTED" | "IN_PROGRESS" | "DELIVERED" | "CANCELLED";
-export type CallStatus = "NEW" | "ACKED" | "DONE";
-export type PaymentStatus = "PENDING" | "CONFIRMED" | "CANCELLED";
-export type CallType = "WAITER" | "HOOKAH" | "BILL" | "HELP";
+type CallStatus = "NEW" | "ACKED" | "DONE";
+type PaymentStatus = "PENDING" | "CONFIRMED" | "CANCELLED";
 export type PaymentMethod = "CARD" | "CASH";
 
 export type StaffOrderRequest = {
@@ -376,7 +417,7 @@ export type StaffOrderRequest = {
   status: CallStatus;
   createdAt: string;
   table: { id: number; code: string; label: string | null };
-  session: { id: string; user: { id: string; name: string; phone: string | null } | null };
+  session: { id: string; user: { id: string; name: string } | null };
 };
 
 /**
@@ -388,31 +429,54 @@ function withPortion<T extends { name: string; portion?: string | null }>(line: 
 }
 
 export async function listOrderRequests(opts?: FetchOpts): Promise<ApiResult<{ requests: StaffOrderRequest[] }>> {
-  return tryPaths<{ ok: true; requests: StaffOrderRequest[] }>(
-    ["/staff/dashboard/order-requests"],
+  return fetchJson<{ ok: true; requests: StaffOrderRequest[] }>(
+    "/staff/dashboard/order-requests",
     { method: "GET" },
     { timeoutMs: LIST_TIMEOUT_MS, ...opts }
   );
 }
 
 export async function connectOrderRequest(id: string): Promise<ApiResult<{ request: StaffOrderRequest }>> {
-  return tryPaths<{ ok: true; request: StaffOrderRequest }>(
-    [`/staff/dashboard/order-requests/${id}/connect`],
+  return fetchJson<{ ok: true; request: StaffOrderRequest }>(
+    `/staff/dashboard/order-requests/${id}/connect`,
     { method: "POST", body: JSON.stringify({}) }
   );
 }
 
 export async function dismissOrderRequest(id: string): Promise<ApiResult<{ ok: true }>> {
-  return tryPaths<{ ok: true }>([`/staff/dashboard/order-requests/${id}/done`], {
+  return fetchJson<{ ok: true }>(`/staff/dashboard/order-requests/${id}/done`, {
     method: "POST",
     body: JSON.stringify({}),
   });
 }
 
-export async function createTableOrder(payload: {
+/** A new key for one opening of the order screen (see createTableOrder). */
+export function newDraftId() {
+  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/** FNV-1a: a short fingerprint of what is being sent. */
+function fingerprint(text: string) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+/**
+ * `draftId`: one per opening of the order screen. The same order sent again
+ * (its answer was lost) carries the same key, and the server answers it with
+ * the first result instead of making a second order; a changed order is a
+ * new one. `sessionId` is the table's current one and stays out of the key:
+ * it can change between two sends (a guest scans in meanwhile).
+ */
+export async function createTableOrder(draftId: string, payload: {
   tableId: number;
   sessionId: string;
-  requestId?: string;
   comment?: string;
   items: Array<{
     menuItemId: number;
@@ -423,19 +487,23 @@ export async function createTableOrder(payload: {
   }>;
   /** Kitchen: «По готовности» (each dish when ready) or «Всё вместе». */
   serveMode?: "readiness" | "together";
-}): Promise<ApiResult<any>> {
-  const r = await tryPaths<any>(
-    ["/staff/dashboard/table-orders"],
-    { method: "POST", body: JSON.stringify(payload) }
+}): Promise<ApiResult<{ ticketIds: string[] }>> {
+  const clientOrderId = `${draftId}-${fingerprint(JSON.stringify({ ...payload, sessionId: undefined }))}`;
+  const r = await fetchJson<{ ok: true; ticketIds?: string[] }>(
+    "/staff/dashboard/table-orders",
+    { method: "POST", body: JSON.stringify({ ...payload, clientOrderId }) }
   );
+  if (!r.ok) return r;
+  const ticketIds = Array.isArray(r.data.ticketIds) ? r.data.ticketIds : [];
   // My own order: no "new order" sound for it on this device.
-  if (r.ok && Array.isArray(r.data?.ticketIds)) markOwnAlerts(r.data.ticketIds.map((id: string) => `ticket:${id}`));
-  return r;
+  markOwnAlerts(ticketIds.map((id) => `ticket:${id}`));
+  return { ok: true, data: { ticketIds } };
 }
 
 // STATION TICKETS — one per station (kitchen / bar / hookah) per send.
-export type TicketStatus = "NEW" | "ACCEPTED" | "READY" | "SERVED" | "CANCELLED";
-export type TicketAction = "accept" | "ready" | "served";
+// «Готово» makes a ticket SERVED: done at the station, the waiter carries it out.
+type TicketStatus = "NEW" | "ACCEPTED" | "SERVED" | "CANCELLED";
+export type TicketAction = "accept" | "ready";
 
 export type StationTicket = {
   id: string;
@@ -468,9 +536,8 @@ export type StationTicket = {
     qty: number;
     comment: string | null;
     priceCzk: number;
-    /** «По готовности» only: this dish is ready / was carried out. */
+    /** «По готовности» only: when this dish was ready (and on its way to the table). */
     readyAt?: string | null;
-    servedAt?: string | null;
     /** A sushi set's pick: shown as «+ PHILLY MAKI» under its set. */
     parentItemId?: string | null;
   }>;
@@ -493,15 +560,94 @@ export type StationCallState = {
   comingAt: string | null;
 } | null;
 
+/**
+ * `readySince`: what was ready after this moment is still on its way to the
+ * table — the waiter's «Готово · несите». `shiftId`: the open shift the list
+ * belongs to (null: none).
+ */
 export async function listTickets(
-  view: "active" | "served" = "active",
+  view: "active" | "history" = "active",
   opts?: FetchOpts
-): Promise<ApiResult<{ tickets: StationTicket[]; stationCall: StationCallState }>> {
-  return tryPaths<{ ok: true; tickets: StationTicket[]; stationCall?: StationCallState }>(
-    [`/staff/tickets?view=${view}`],
+): Promise<
+  ApiResult<{ tickets: StationTicket[]; readySince: string; stationCall: StationCallState; shiftId: string | null }>
+> {
+  return fetchJson<{
+    ok: true;
+    tickets: StationTicket[];
+    readySince: string;
+    stationCall?: StationCallState;
+    shiftId?: string | null;
+  }>(`/staff/tickets?view=${view}`, { method: "GET" }, { timeoutMs: LIST_TIMEOUT_MS, ...opts }).then((r) =>
+    r.ok
+      ? {
+          ok: true,
+          data: {
+            tickets: r.data.tickets,
+            readySince: r.data.readySince,
+            stationCall: r.data.stationCall ?? null,
+            shiftId: r.data.shiftId ?? null,
+          },
+        }
+      : r
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* «История» of the current shift (waiters, manager)                   */
+/* ------------------------------------------------------------------ */
+
+export type OrderHistoryEntry = {
+  id: string;
+  at: string;
+  table: string;
+  by: string | null;
+  comment: string | null;
+  totalCzk: number;
+  parts: Array<{ station: MenuSection; status: TicketStatus; doneAt: string | null }>;
+  lines: Array<{
+    id: string;
+    station: MenuSection;
+    name: string;
+    portion: string | null;
+    qty: number;
+    priceCzk: number;
+    comment: string | null;
+    picks: Array<{ id: string; name: string; qty: number; comment: string | null }>;
+  }>;
+  cancelled: Array<{ id: string; at: string; name: string; qty: number; totalCzk: number; reason: string | null; by: string }>;
+};
+
+export type BillHistoryEntry = {
+  id: string;
+  at: string;
+  table: string;
+  /** null — paid without an account. */
+  guest: string | null;
+  method: "CARD" | "CASH";
+  billTotalCzk: number;
+  cashbackCzk: number;
+  amountCzk: number;
+  tipCzk: number;
+  by: string;
+  lines: Array<{ name: string; qty: number; totalCzk: number }>;
+};
+
+/** Every order sent this shift, newest first. */
+export async function getOrderHistory(opts?: FetchOpts): Promise<ApiResult<OrderHistoryEntry[]>> {
+  return fetchJson<{ ok: true; orders: OrderHistoryEntry[] }>(
+    "/staff/history/orders",
     { method: "GET" },
     { timeoutMs: LIST_TIMEOUT_MS, ...opts }
-  ).then((r) => (r.ok ? { ok: true, data: { tickets: r.data.tickets, stationCall: r.data.stationCall ?? null } } : r));
+  ).then((r) => (r.ok ? { ok: true, data: r.data.orders } : r));
+}
+
+/** Every bill paid this shift, newest first. */
+export async function getBillHistory(opts?: FetchOpts): Promise<ApiResult<BillHistoryEntry[]>> {
+  return fetchJson<{ ok: true; bills: BillHistoryEntry[] }>(
+    "/staff/history/bills",
+    { method: "GET" },
+    { timeoutMs: LIST_TIMEOUT_MS, ...opts }
+  ).then((r) => (r.ok ? { ok: true, data: r.data.bills } : r));
 }
 
 /** Kitchen, «по готовности»: one dish is ready. */
@@ -509,15 +655,15 @@ export async function markTicketItemReady(
   ticketId: string,
   itemId: string
 ): Promise<ApiResult<{ changed: boolean; status: TicketStatus }>> {
-  return tryPaths<{ ok: true; changed: boolean; status: TicketStatus }>(
-    [`/staff/tickets/${ticketId}/items/${encodeURIComponent(itemId)}/ready`],
+  return fetchJson<{ ok: true; changed: boolean; status: TicketStatus }>(
+    `/staff/tickets/${ticketId}/items/${encodeURIComponent(itemId)}/ready`,
     { method: "POST", body: JSON.stringify({}) }
   ).then((r) => (r.ok ? { ok: true, data: { changed: r.data.changed, status: r.data.status } } : r));
 }
 
 /** Kitchen / bar tablet: «Позвать официанта». */
 export async function callWaiterFromStation(): Promise<ApiResult<{ id: string }>> {
-  return tryPaths<{ ok: true; id: string }>(["/staff/tickets/call-waiter"], {
+  return fetchJson<{ ok: true; id: string }>("/staff/tickets/call-waiter", {
     method: "POST",
     body: JSON.stringify({}),
   }).then((r) => (r.ok ? { ok: true, data: { id: r.data.id } } : r));
@@ -527,8 +673,8 @@ export async function callWaiterFromStation(): Promise<ApiResult<{ id: string }>
 export type StationCallRow = { station: MenuSection; who: string; since: string; count: number; lastId: string };
 
 export async function listStationCalls(opts?: FetchOpts): Promise<ApiResult<{ calls: StationCallRow[] }>> {
-  return tryPaths<{ ok: true; calls: StationCallRow[] }>(
-    ["/staff/dashboard/station-calls"],
+  return fetchJson<{ ok: true; calls: StationCallRow[] }>(
+    "/staff/dashboard/station-calls",
     { method: "GET" },
     { timeoutMs: LIST_TIMEOUT_MS, ...opts }
   ).then((r) => (r.ok ? { ok: true, data: { calls: r.data.calls } } : r));
@@ -536,7 +682,7 @@ export async function listStationCalls(opts?: FetchOpts): Promise<ApiResult<{ ca
 
 /** «Иду». */
 export async function ackStationCall(station: MenuSection): Promise<ApiResult<{ closed: number }>> {
-  return tryPaths<{ ok: true; closed: number }>([`/staff/dashboard/station-calls/${station}/ack`], {
+  return fetchJson<{ ok: true; closed: number }>(`/staff/dashboard/station-calls/${station}/ack`, {
     method: "POST",
     body: JSON.stringify({}),
   }).then((r) => (r.ok ? { ok: true, data: { closed: r.data.closed } } : r));
@@ -548,7 +694,7 @@ export async function moveTicket(
 ): Promise<ApiResult<{ changed: boolean; status: TicketStatus }>> {
   // I mark it ready: no "ready" sound for it on this device.
   if (action === "ready") markOwnAlerts([`ticket_ready:${id}`]);
-  return tryPaths<{ ok: true; changed: boolean; status: TicketStatus }>([`/staff/tickets/${id}/${action}`], {
+  return fetchJson<{ ok: true; changed: boolean; status: TicketStatus }>(`/staff/tickets/${id}/${action}`, {
     method: "POST",
     body: JSON.stringify({}),
   }).then((r) => (r.ok ? { ok: true, data: { changed: r.data.changed, status: r.data.status } } : r));
@@ -559,8 +705,8 @@ export async function setTicketEta(
   id: string,
   minutes: number | null
 ): Promise<ApiResult<{ etaAt: string | null; etaMinutes: number | null; accepted: boolean }>> {
-  return tryPaths<{ ok: true; etaAt: string | null; etaMinutes: number | null; accepted: boolean }>(
-    [`/staff/tickets/${id}/eta`],
+  return fetchJson<{ ok: true; etaAt: string | null; etaMinutes: number | null; accepted: boolean }>(
+    `/staff/tickets/${id}/eta`,
     { method: "POST", body: JSON.stringify({ minutes }) }
   ).then((r) =>
     r.ok ? { ok: true, data: { etaAt: r.data.etaAt, etaMinutes: r.data.etaMinutes, accepted: r.data.accepted } } : r
@@ -573,8 +719,8 @@ export async function cancelOrderItem(
   itemId: string,
   body: { qty?: number; reason?: string }
 ): Promise<ApiResult<{ orderCancelled: boolean; cancelledQty: number }>> {
-  return tryPaths<{ ok: true; orderCancelled: boolean; cancelledQty: number }>(
-    [`/staff/dashboard/orders/${orderId}/items/${itemId}/cancel`],
+  return fetchJson<{ ok: true; orderCancelled: boolean; cancelledQty: number }>(
+    `/staff/dashboard/orders/${orderId}/items/${itemId}/cancel`,
     { method: "POST", body: JSON.stringify(body) }
   ).then((r) =>
     r.ok ? { ok: true, data: { orderCancelled: r.data.orderCancelled, cancelledQty: r.data.cancelledQty } } : r
@@ -584,73 +730,48 @@ export async function cancelOrderItem(
 export type StaffCall = {
   id: string;
   status: CallStatus;
-  type: CallType;
+  /** A guest asking to order is an order request (see listOrderRequests), never a call. */
+  type: "HOOKAH" | "BILL" | "HELP";
   message: string | null;
   createdAt: string;
   table: { id: number; code: string; label: string | null };
-  session: { id: string; user: { id: string; name: string; phone: string | null } | null };
+  session: { id: string; user: { id: string; name: string } | null };
 };
 
 export async function listCalls(status: CallStatus, opts?: FetchOpts): Promise<ApiResult<{ calls: StaffCall[] }>> {
-  return tryPaths<{ ok: true; calls: StaffCall[] }>(
-    [`/staff/dashboard/calls?status=${status}`],
+  return fetchJson<{ ok: true; calls: StaffCall[] }>(
+    `/staff/dashboard/calls?status=${status}`,
     { method: "GET" },
     { timeoutMs: LIST_TIMEOUT_MS, ...opts }
   ).then((r) => (r.ok ? { ok: true, data: { calls: r.data.calls } } : r));
 }
 
 export async function updateCallStatus(id: string, status: CallStatus): Promise<ApiResult<{ ok: true }>> {
-  return tryPaths<{ ok: true }>(
-    [`/staff/dashboard/calls/${id}/status`],
+  return fetchJson<{ ok: true }>(
+    `/staff/dashboard/calls/${id}/status`,
     { method: "PATCH", body: JSON.stringify({ status }) }
   );
 }
 
 export type StaffActiveTable = {
   table: { id: number; code: string; label: string | null };
-  session: {
-    id: string;
-    startedAt: string;
-    user: { id: string; name: string; phone: string | null } | null;
-  };
+  session: { id: string; startedAt: string };
   /** Everyone signed in at the table (a table can have several open sessions). */
   guests?: string[];
-  isActive: boolean;
   openItemsCount: number;
   activeCallsCount: number;
   pendingPaymentsCount: number;
   lastActivityAt: string;
-  capabilities: {
-    canDisconnect: boolean;
-    disconnectBlockedReason: string | null;
-  };
 };
 
 export type StaffActiveTableDetails = {
   table: { id: number; code: string; label: string | null };
-  session: {
-    id: string;
-    startedAt: string;
-    user: { id: string; name: string; phone: string | null } | null;
-  };
+  /** The table's current session: orders punched here go to it. */
+  session: { id: string; startedAt: string };
   /** Everyone signed in at the table (a table can have several open sessions). */
   guests?: string[];
   /** The same guests, to choose who pays (cashback) and to detach a wrong one. */
   people: TablePerson[];
-  orders: Array<{
-    id: string;
-    status: OrderStatus;
-    comment: string | null;
-    createdAt: string;
-    totalCzk: number;
-    items: Array<{
-      id: string;
-      qty: number;
-      comment: string | null;
-      priceCzk: number;
-      menuItem: { id: number; name: string };
-    }>;
-  }>;
   payableItems: Array<{
     orderId: string;
     orderItemId: string;
@@ -663,16 +784,11 @@ export type StaffActiveTableDetails = {
     comment?: string;
   }>;
   billTotalCzk: number;
-  activeCalls: Array<{
-    id: string;
-    type: CallType;
-    status: CallStatus;
-    message: string | null;
-    createdAt: string;
-  }>;
   pendingPayment: null | {
     id: string;
     status: PaymentStatus;
+    /** The guest session the bill is for (its account gets the cashback). */
+    sessionId: string;
     method: PaymentMethod;
     createdAt: string;
     billTotalCzk: number;
@@ -684,21 +800,10 @@ export type StaffActiveTableDetails = {
     dueCzk: number;
     /** Whose account gets this bill's cashback (null: nobody's). */
     payerName?: string | null;
-    selectedItems: Array<{
-      orderItemId: string;
-      menuItemId: number;
-      name: string;
-      qty: number;
-      unitPriceCzk: number;
-      totalCzk: number;
-      comment?: string;
-    }>;
   };
   capabilities: {
-    canAddItems: boolean;
     canSettle: boolean;
     canDisconnect: boolean;
-    disconnectBlockedReason: string | null;
   };
 };
 
@@ -708,8 +813,8 @@ export type StaffFreeTable = { id: number; code: string };
 export async function listActiveTables(
   opts?: FetchOpts
 ): Promise<ApiResult<{ tables: StaffActiveTable[]; freeTables: StaffFreeTable[] }>> {
-  return tryPaths<{ ok: true; tables: StaffActiveTable[]; freeTables?: StaffFreeTable[] }>(
-    ["/staff/dashboard/tables"],
+  return fetchJson<{ ok: true; tables: StaffActiveTable[]; freeTables?: StaffFreeTable[] }>(
+    "/staff/dashboard/tables",
     { method: "GET" },
     { timeoutMs: LIST_TIMEOUT_MS, ...opts }
   ).then((r) => (r.ok ? { ok: true, data: { tables: r.data.tables, freeTables: r.data.freeTables ?? [] } } : r));
@@ -744,8 +849,8 @@ export type GuestMatch = {
 };
 
 export async function searchGuests(q: string): Promise<ApiResult<{ guests: GuestMatch[] }>> {
-  return tryPaths<{ ok: true; guests: GuestMatch[] }>(
-    [`/staff/dashboard/guests/search?q=${encodeURIComponent(q)}`],
+  return fetchJson<{ ok: true; guests: GuestMatch[] }>(
+    `/staff/dashboard/guests/search?q=${encodeURIComponent(q)}`,
     { method: "GET" },
     { timeoutMs: LIST_TIMEOUT_MS }
   ).then((r) => (r.ok ? { ok: true, data: { guests: r.data.guests } } : r));
@@ -753,7 +858,7 @@ export async function searchGuests(q: string): Promise<ApiResult<{ guests: Guest
 
 /** «Открыть стол»: guests who didn't scan. */
 export async function openTable(tableId: number): Promise<ApiResult<{ sessionId: string; opened: boolean }>> {
-  return tryPaths<{ ok: true; sessionId: string; opened: boolean }>([`/staff/dashboard/tables/${tableId}/open`], {
+  return fetchJson<{ ok: true; sessionId: string; opened: boolean }>(`/staff/dashboard/tables/${tableId}/open`, {
     method: "POST",
     body: JSON.stringify({}),
   }).then((r) => (r.ok ? { ok: true, data: { sessionId: r.data.sessionId, opened: r.data.opened } } : r));
@@ -764,7 +869,7 @@ export async function attachGuest(
   tableId: number,
   userId: string
 ): Promise<ApiResult<{ name: string; already: boolean }>> {
-  return tryPaths<{ ok: true; name: string; already: boolean }>([`/staff/dashboard/tables/${tableId}/guests`], {
+  return fetchJson<{ ok: true; name: string; already: boolean }>(`/staff/dashboard/tables/${tableId}/guests`, {
     method: "POST",
     body: JSON.stringify({ userId }),
   }).then((r) => (r.ok ? { ok: true, data: { name: r.data.name, already: r.data.already } } : r));
@@ -772,14 +877,14 @@ export async function attachGuest(
 
 /** «Отвязать»: a guest attached by mistake (before anything was billed to them). */
 export async function detachGuest(tableId: number, sessionId: string): Promise<ApiResult<{ ok: true }>> {
-  return tryPaths<{ ok: true }>([`/staff/dashboard/tables/${tableId}/guests/${encodeURIComponent(sessionId)}`], {
+  return fetchJson<{ ok: true }>(`/staff/dashboard/tables/${tableId}/guests/${encodeURIComponent(sessionId)}`, {
     method: "DELETE",
   }).then((r) => (r.ok ? { ok: true, data: { ok: true } } : r));
 }
 
 /** Manager: every table of the venue to move lines to. */
 export async function listTableChoices(): Promise<ApiResult<{ tables: TableChoice[] }>> {
-  return tryPaths<{ ok: true; tables: TableChoice[] }>(["/staff/dashboard/tables/choices"], { method: "GET" }).then((r) =>
+  return fetchJson<{ ok: true; tables: TableChoice[] }>("/staff/dashboard/tables/choices", { method: "GET" }).then((r) =>
     r.ok ? { ok: true, data: { tables: r.data.tables } } : r
   );
 }
@@ -790,7 +895,7 @@ export async function cancelTableItems(
   lines: TableLineChoice[],
   reason?: string
 ): Promise<ApiResult<{ cancelled: number }>> {
-  return tryPaths<{ ok: true; cancelled: number }>([`/staff/dashboard/tables/${tableId}/items/cancel`], {
+  return fetchJson<{ ok: true; cancelled: number }>(`/staff/dashboard/tables/${tableId}/items/cancel`, {
     method: "POST",
     body: JSON.stringify({ lines, ...(reason ? { reason } : {}) }),
   }).then((r) => (r.ok ? { ok: true, data: { cancelled: r.data.cancelled } } : r));
@@ -802,15 +907,19 @@ export async function moveTableItems(
   toTableId: number,
   lines: TableLineChoice[]
 ): Promise<ApiResult<{ moved: number; toTable: string }>> {
-  return tryPaths<{ ok: true; moved: number; toTable: string }>([`/staff/dashboard/tables/${tableId}/items/move`], {
+  return fetchJson<{ ok: true; moved: number; toTable: string }>(`/staff/dashboard/tables/${tableId}/items/move`, {
     method: "POST",
     body: JSON.stringify({ toTableId, lines }),
   }).then((r) => (r.ok ? { ok: true, data: { moved: r.data.moved, toTable: r.data.toTable } } : r));
 }
 
-/** «Закрыть стол»: the guests paid and left — free the table (refused while anything is unpaid). */
+/**
+ * «Закрыть стол»: the guests paid and left — free the table (refused while
+ * anything is unpaid). A table that is already closed answers ok, so a
+ * second tap or a retry is not an error.
+ */
 export async function disconnectTable(tableId: number): Promise<ApiResult<{ ok: true }>> {
-  return tryPaths<{ ok: true }>([`/staff/dashboard/tables/${tableId}/disconnect`], {
+  return fetchJson<{ ok: true }>(`/staff/dashboard/tables/${tableId}/disconnect`, {
     method: "POST",
     body: JSON.stringify({}),
   });
@@ -820,8 +929,8 @@ export async function getActiveTableDetails(
   tableId: number,
   opts?: FetchOpts
 ): Promise<ApiResult<{ table: StaffActiveTableDetails }>> {
-  return tryPaths<{ ok: true } & StaffActiveTableDetails>(
-    [`/staff/dashboard/tables/${tableId}`],
+  return fetchJson<{ ok: true } & StaffActiveTableDetails>(
+    `/staff/dashboard/tables/${tableId}`,
     { method: "GET" },
     { timeoutMs: LIST_TIMEOUT_MS, ...opts }
   ).then((r) =>
@@ -834,10 +943,8 @@ export async function getActiveTableDetails(
               session: r.data.session,
               guests: r.data.guests ?? [],
               people: r.data.people ?? [],
-              orders: r.data.orders,
               payableItems: (r.data.payableItems ?? []).map(withPortion),
               billTotalCzk: r.data.billTotalCzk,
-              activeCalls: r.data.activeCalls,
               pendingPayment: r.data.pendingPayment,
               capabilities: r.data.capabilities,
             },
@@ -847,54 +954,81 @@ export async function getActiveTableDetails(
   );
 }
 
-export async function requestTablePayment(
+/**
+ * «Картой / Наличными · сумма»: the waiter has the money — the bill is made
+ * and confirmed in one go. `expectedDueCzk` is the amount on the button: a
+ * bill that comes to anything else is refused and nothing is saved.
+ */
+export async function settleTable(
   tableId: number,
   method: PaymentMethod,
-  opts?: {
+  opts: {
     /** Who pays — their account gets the cashback; "none": nobody's. */
     payerSessionId?: string;
     /** Take the payer's cashback off this bill. */
     useCashback?: boolean;
     /** Only these lines (the bill split between guests). */
     items?: TableLineChoice[];
+    /** What the screen showed: the bill, and the amount on the button. */
+    expectedTotalCzk: number;
+    expectedDueCzk: number;
   }
-): Promise<ApiResult<any>> {
-  const r = await tryPaths<any>(
-    [`/staff/dashboard/tables/${tableId}/request-payment`],
+): Promise<ApiResult<{ loyaltyAppliedCzk: number; tableClosed: boolean }>> {
+  return fetchJson<{ ok: true; loyaltyAppliedCzk?: number; tableClosed?: boolean }>(
+    `/staff/dashboard/tables/${tableId}/request-payment`,
     {
       method: "POST",
       body: JSON.stringify({
         method,
-        ...(opts?.payerSessionId ? { payerSessionId: opts.payerSessionId } : {}),
-        ...(opts?.useCashback ? { useCashback: true } : {}),
-        ...(opts?.items?.length ? { items: opts.items } : {}),
+        settle: true,
+        expectedTotalCzk: opts.expectedTotalCzk,
+        expectedDueCzk: opts.expectedDueCzk,
+        ...(opts.payerSessionId ? { payerSessionId: opts.payerSessionId } : {}),
+        ...(opts.useCashback ? { useCashback: true } : {}),
+        ...(opts.items?.length ? { items: opts.items } : {}),
       }),
     }
-  );
-  // I asked for the bill myself: no "payment request" sound for it here.
-  if (r.ok && r.data?.payment?.id) markOwnAlerts([`payment_pending:${r.data.payment.id}`]);
-  return r;
+  ).then((r): ApiResult<{ loyaltyAppliedCzk: number; tableClosed: boolean }> => {
+    if (!r.ok) return r;
+    // Money: «Оплачено» only when the server says the bill was confirmed. An
+    // answer without `tableClosed` (a server that only issued the bill) still
+    // waits for «Подтвердить оплату».
+    if (typeof r.data.tableClosed !== "boolean") {
+      return {
+        ok: false,
+        status: 409,
+        code: "BILL_NOT_CONFIRMED",
+        error: "Счёт выставлен, но ещё не подтверждён — подтвердите оплату на экране стола",
+      };
+    }
+    return { ok: true, data: { loyaltyAppliedCzk: r.data.loyaltyAppliedCzk ?? 0, tableClosed: r.data.tableClosed } };
+  });
 }
 
 /**
- * `expectedDueCzk`: the amount the screen showed. The server refuses with 409
- * BILL_CHANGED when the bill is no longer that (changed since it was read).
+ * The bill as the screen showed it: what to collect, card or cash, whose
+ * account. The server refuses with 409 BILL_CHANGED when the bill is no
+ * longer that (changed since it was read) and confirms nothing.
  */
-export async function confirmPayment(id: string, expectedDueCzk?: number): Promise<ApiResult<any>> {
-  return tryPaths<any>(
-    [`/staff/dashboard/payments/${id}/confirm`],
-    {
-      method: "POST",
-      body: JSON.stringify(typeof expectedDueCzk === "number" ? { expectedDueCzk } : {}),
-    }
-  );
+export async function confirmPayment(
+  id: string,
+  expected: { dueCzk: number; method: PaymentMethod; payerSessionId: string }
+): Promise<ApiResult<{ tableClosed: boolean }>> {
+  return fetchJson<{ ok: true; tableClosed?: boolean }>(`/staff/dashboard/payments/${id}/confirm`, {
+    method: "POST",
+    body: JSON.stringify({
+      expectedDueCzk: expected.dueCzk,
+      expectedMethod: expected.method,
+      expectedPayerSessionId: expected.payerSessionId,
+    }),
+  }).then((r) => (r.ok ? { ok: true, data: { tableClosed: r.data.tableClosed === true } } : r));
 }
 
-export async function cancelPayment(id: string): Promise<ApiResult<any>> {
-  return tryPaths<any>(
-    [`/staff/dashboard/payments/${id}/cancel`],
-    { method: "POST", body: JSON.stringify({}) }
-  );
+export async function cancelPayment(id: string): Promise<ApiResult<{ ok: true }>> {
+  return fetchJson<{ ok: true }>(`/staff/dashboard/payments/${id}/cancel`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
 }
 
 // SHIFT REPORTS (manager: own venue, admin: all)
@@ -981,21 +1115,28 @@ export type ShiftSummaryRow = {
   totalCzk: number;
 };
 
-export async function listShiftReports(venue?: AdminVenueScope): Promise<ApiResult<{ shifts: ShiftSummaryRow[] }>> {
-  return tryPaths<{ ok: true; shifts: ShiftSummaryRow[] }>(
-    [withQuery("/staff/reports/shifts", { venue: venue && venue !== "all" ? venue : undefined })],
+/** `limit`: only the newest this many (the server's default otherwise). */
+export async function listShiftReports(
+  venue?: AdminVenueScope,
+  limit?: number
+): Promise<ApiResult<{ shifts: ShiftSummaryRow[] }>> {
+  return fetchJson<{ ok: true; shifts: ShiftSummaryRow[] }>(
+    withQuery("/staff/reports/shifts", {
+      venue: venue && venue !== "all" ? venue : undefined,
+      limit: limit ? String(limit) : undefined,
+    }),
     { method: "GET" }
   ).then((r) => (r.ok ? { ok: true, data: { shifts: r.data.shifts } } : r));
 }
 
 export async function getShiftReport(id: string): Promise<ApiResult<{ report: ShiftReport }>> {
-  return tryPaths<{ ok: true; report: ShiftReport }>([`/staff/reports/shifts/${id}`], { method: "GET" }).then((r) =>
+  return fetchJson<{ ok: true; report: ShiftReport }>(`/staff/reports/shifts/${id}`, { method: "GET" }).then((r) =>
     r.ok ? { ok: true, data: { report: r.data.report } } : r
   );
 }
 
 // ADMIN
-export type AdminVenueStat = {
+type AdminVenueStat = {
   venueId: number;
   slug: string;
   name: string;
@@ -1039,20 +1180,23 @@ export async function getAdminSummary(
   range: AdminRange = "all",
   venue: AdminVenueScope = "all"
 ): Promise<ApiResult<{ summary: AdminSummary }>> {
-  return tryPaths<{ ok: true; summary: AdminSummary }>(
-    [withQuery("/staff/admin/summary", { range, venue: venueParam(venue) })],
+  return fetchJson<{ ok: true; summary: AdminSummary }>(
+    withQuery("/staff/admin/summary", { range, venue: venueParam(venue) }),
     { method: "GET" }
   ).then((r) => (r.ok ? { ok: true, data: { summary: r.data.summary } } : r));
 }
 
+/** `q`: server-side search (name, e-mail, phone). `limited`: the list hit its cap — refine the search. */
 export async function getAdminUsers(
   range: AdminRange = "all",
-  venue: AdminVenueScope = "all"
-): Promise<ApiResult<{ users: AdminUserItem[] }>> {
-  return tryPaths<{ ok: true; users: AdminUserItem[] }>(
-    [withQuery("/staff/admin/users", { range, venue: venueParam(venue) })],
+  venue: AdminVenueScope = "all",
+  q?: string
+): Promise<ApiResult<{ users: AdminUserItem[]; limited: boolean }>> {
+  const search = q?.trim() || undefined;
+  return fetchJson<{ ok: true; users: AdminUserItem[]; limited?: boolean }>(
+    withQuery("/staff/admin/users", { range, venue: venueParam(venue), q: search }),
     { method: "GET" }
-  ).then((r) => (r.ok ? { ok: true, data: { users: r.data.users } } : r));
+  ).then((r) => (r.ok ? { ok: true, data: { users: r.data.users, limited: !!r.data.limited } } : r));
 }
 
 // ===== ADMIN: A GUEST'S CASHBACK BY HAND =====
@@ -1075,8 +1219,8 @@ export async function getAdminGuestCashback(
   userId: string,
   venue: AdminCashbackVenue
 ): Promise<ApiResult<AdminGuestCashback>> {
-  return tryPaths<{ ok: true } & AdminGuestCashback>(
-    [withQuery(`/staff/admin/users/${encodeURIComponent(userId)}/cashback`, { venue })],
+  return fetchJson<{ ok: true } & AdminGuestCashback>(
+    withQuery(`/staff/admin/users/${encodeURIComponent(userId)}/cashback`, { venue }),
     { method: "GET" },
     { fresh: true }
   );
@@ -1084,10 +1228,17 @@ export async function getAdminGuestCashback(
 
 export async function adjustAdminGuestCashback(
   userId: string,
-  payload: { venue: AdminCashbackVenue; action: "credit" | "debit"; amountCzk: number; reason?: string }
+  payload: {
+    venue: AdminCashbackVenue;
+    action: "credit" | "debit";
+    amountCzk: number;
+    reason?: string;
+    /** One id per operation, kept across retries: the server applies it once. */
+    clientOpId?: string;
+  }
 ): Promise<ApiResult<AdminGuestCashback>> {
-  return tryPaths<{ ok: true } & AdminGuestCashback>(
-    [`/staff/admin/users/${encodeURIComponent(userId)}/cashback`],
+  return fetchJson<{ ok: true } & AdminGuestCashback>(
+    `/staff/admin/users/${encodeURIComponent(userId)}/cashback`,
     { method: "POST", body: JSON.stringify(payload) }
   );
 }
@@ -1099,6 +1250,8 @@ export type AdminMenuItem = {
   id: number;
   name: string;
   nameCs: string | null;
+  /** Russian name, only for the waiters' search. */
+  nameRu: string | null;
   description: string | null;
   descriptionCs: string | null;
   priceCzk: number;
@@ -1130,8 +1283,8 @@ export type AdminMenu = {
 export type AdminMenuVenue = Exclude<AdminVenueScope, "all">;
 
 export async function getAdminMenu(venue: AdminMenuVenue): Promise<ApiResult<AdminMenu>> {
-  return tryPaths<{ ok: true } & AdminMenu>(
-    [withQuery("/staff/admin/menu", { venue })],
+  return fetchJson<{ ok: true } & AdminMenu>(
+    withQuery("/staff/admin/menu", { venue }),
     { method: "GET" }
   ).then((r) => (r.ok ? { ok: true, data: { venue: r.data.venue, categories: r.data.categories } } : r));
 }
@@ -1140,8 +1293,8 @@ export async function createAdminCategory(
   venue: AdminMenuVenue,
   body: { name: string; nameCs?: string; section: AdminMenuSection; sort?: number }
 ): Promise<ApiResult<{ category: { id: number } }>> {
-  return tryPaths<{ ok: true; category: { id: number } }>(
-    [withQuery("/staff/admin/menu/categories", { venue })],
+  return fetchJson<{ ok: true; category: { id: number } }>(
+    withQuery("/staff/admin/menu/categories", { venue }),
     { method: "POST", body: JSON.stringify(body) }
   ).then((r) => (r.ok ? { ok: true, data: { category: r.data.category } } : r));
 }
@@ -1151,8 +1304,8 @@ export async function updateAdminCategory(
   id: number,
   body: { name?: string; nameCs?: string | null; section?: AdminMenuSection; sort?: number }
 ): Promise<ApiResult<{ ok: true }>> {
-  return tryPaths<{ ok: true }>(
-    [withQuery(`/staff/admin/menu/categories/${id}`, { venue })],
+  return fetchJson<{ ok: true }>(
+    withQuery(`/staff/admin/menu/categories/${id}`, { venue }),
     { method: "PATCH", body: JSON.stringify(body) }
   ).then((r) => (r.ok ? { ok: true, data: { ok: true } } : r));
 }
@@ -1161,8 +1314,8 @@ export async function deleteAdminCategory(
   venue: AdminMenuVenue,
   id: number
 ): Promise<ApiResult<{ ok: true }>> {
-  return tryPaths<{ ok: true }>(
-    [withQuery(`/staff/admin/menu/categories/${id}`, { venue })],
+  return fetchJson<{ ok: true }>(
+    withQuery(`/staff/admin/menu/categories/${id}`, { venue }),
     { method: "DELETE" }
   ).then((r) => (r.ok ? { ok: true, data: { ok: true } } : r));
 }
@@ -1173,6 +1326,7 @@ export async function createAdminItem(
     categoryId: number;
     name: string;
     nameCs?: string;
+    nameRu?: string;
     description?: string;
     descriptionCs?: string;
     priceCzk: number;
@@ -1182,8 +1336,8 @@ export async function createAdminItem(
     station?: AdminMenuSection | null;
   }
 ): Promise<ApiResult<{ item: { id: number } }>> {
-  return tryPaths<{ ok: true; item: { id: number } }>(
-    [withQuery("/staff/admin/menu/items", { venue })],
+  return fetchJson<{ ok: true; item: { id: number } }>(
+    withQuery("/staff/admin/menu/items", { venue }),
     { method: "POST", body: JSON.stringify(body) }
   ).then((r) => (r.ok ? { ok: true, data: { item: r.data.item } } : r));
 }
@@ -1195,6 +1349,7 @@ export async function updateAdminItem(
     categoryId?: number;
     name?: string;
     nameCs?: string | null;
+    nameRu?: string | null;
     description?: string | null;
     descriptionCs?: string | null;
     priceCzk?: number;
@@ -1204,8 +1359,8 @@ export async function updateAdminItem(
     station?: AdminMenuSection | null;
   }
 ): Promise<ApiResult<{ ok: true }>> {
-  return tryPaths<{ ok: true }>(
-    [withQuery(`/staff/admin/menu/items/${id}`, { venue })],
+  return fetchJson<{ ok: true }>(
+    withQuery(`/staff/admin/menu/items/${id}`, { venue }),
     { method: "PATCH", body: JSON.stringify(body) }
   ).then((r) => (r.ok ? { ok: true, data: { ok: true } } : r));
 }
@@ -1214,8 +1369,8 @@ export async function deleteAdminItem(
   venue: AdminMenuVenue,
   id: number
 ): Promise<ApiResult<{ softDeleted: boolean }>> {
-  return tryPaths<{ ok: true; softDeleted: boolean }>(
-    [withQuery(`/staff/admin/menu/items/${id}`, { venue })],
+  return fetchJson<{ ok: true; softDeleted: boolean }>(
+    withQuery(`/staff/admin/menu/items/${id}`, { venue }),
     { method: "DELETE" }
   ).then((r) => (r.ok ? { ok: true, data: { softDeleted: r.data.softDeleted } } : r));
 }

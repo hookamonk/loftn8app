@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ADMIN_VENUES_WITH_ALL,
   getAdminUsers,
@@ -10,60 +10,25 @@ import {
 } from "@/lib/staffApi";
 import { useStaffSession } from "@/providers/staffSession";
 import { GuestCashbackSheet } from "@/components/staff/GuestCashbackSheet";
+import { ADMIN_RANGES, MAIN_ADMIN_VENUE, Segmented } from "../adminUi";
 
-const VENUES = ADMIN_VENUES_WITH_ALL;
+// The search goes to the server once typing pauses this long.
+const SEARCH_DELAY_MS = 300;
 
-const RANGES: Array<{ key: AdminRange; label: string }> = [
-  { key: "today", label: "День" },
-  { key: "week", label: "Неделя" },
-  { key: "month", label: "Месяц" },
-  { key: "all", label: "Всё время" },
-];
-
+// In the venue's time, whatever zone the device is set to.
 function formatDate(value?: string | null) {
   if (!value) return "—";
   return new Date(value).toLocaleDateString("cs-CZ", {
     day: "2-digit",
     month: "short",
     year: "numeric",
+    timeZone: "Europe/Prague",
   });
 }
 
 function initials(name: string) {
   const words = name.trim().split(/\s+/).filter(Boolean);
   return ((words[0]?.[0] ?? "") + (words[1]?.[0] ?? "")).toUpperCase() || "—";
-}
-
-function Segmented<T extends string>({
-  value,
-  options,
-  onChange,
-}: {
-  value: T;
-  options: Array<{ key: T; label: string }>;
-  onChange: (key: T) => void;
-}) {
-  return (
-    <div className="flex flex-wrap gap-2">
-      {options.map((o) => {
-        const active = o.key === value;
-        return (
-          <button
-            key={o.key}
-            onClick={() => onChange(o.key)}
-            className={[
-              "rounded-2xl border px-4 py-2 text-sm font-semibold transition",
-              active
-                ? "border-white/20 bg-white text-black"
-                : "border-white/10 bg-white/5 text-white/70 hover:bg-white/10 hover:text-white",
-            ].join(" ")}
-          >
-            {o.label}
-          </button>
-        );
-      })}
-    </div>
-  );
 }
 
 export default function StaffAdminGuestsPage() {
@@ -73,39 +38,43 @@ export default function StaffAdminGuestsPage() {
   const [venue, setVenue] = useState<AdminVenueScope>("all");
   const [range, setRange] = useState<AdminRange>("all");
   const [users, setUsers] = useState<AdminUserItem[]>([]);
+  // The server sends the newest guests up to a cap: more are only found by searching.
+  const [limited, setLimited] = useState(false);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  // What the list shows results for: the query once typing paused.
+  const [search, setSearch] = useState("");
   // Tap a guest: their cashback — «Начислить» / «Списать».
   const [cashbackFor, setCashbackFor] = useState<AdminUserItem | null>(null);
+  // Filters and searches change quickly: a slower answer for an older one never shows.
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSearch(query.trim()), SEARCH_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [query]);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setErr(null);
-    const r = await getAdminUsers(range, venue);
+    const r = await getAdminUsers(range, venue, search);
+    if (seq !== loadSeqRef.current) return;
     if (!r.ok) {
       setErr(r.error || "Не удалось загрузить гостей");
       setLoading(false);
       return;
     }
     setUsers(r.data.users);
+    setLimited(r.data.limited);
     setLoading(false);
-  }, [range, venue]);
+  }, [range, venue, search]);
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- loads on every filter / search change; stale answers are dropped
     void load();
   }, [load]);
-
-  const q = query.trim().toLowerCase();
-  const filtered = useMemo(() => {
-    if (!q) return users;
-    return users.filter(
-      (u) =>
-        u.name.toLowerCase().includes(q) ||
-        (u.phone ?? "").toLowerCase().includes(q) ||
-        (u.email ?? "").toLowerCase().includes(q),
-    );
-  }, [users, q]);
 
   if (!isAdmin) {
     return (
@@ -121,17 +90,18 @@ export default function StaffAdminGuestsPage() {
       <div className="rounded-[24px] border border-white/10 bg-white/[0.05] p-5 space-y-4">
         <div>
           <div className="mb-2 text-xs uppercase tracking-[0.14em] text-white/45">Точка</div>
-          <Segmented value={venue} options={VENUES} onChange={setVenue} />
+          <Segmented value={venue} options={ADMIN_VENUES_WITH_ALL} onChange={setVenue} />
         </div>
         <div>
           <div className="mb-2 text-xs uppercase tracking-[0.14em] text-white/45">Регистрация за</div>
-          <Segmented value={range} options={RANGES} onChange={setRange} />
+          <Segmented value={range} options={ADMIN_RANGES} onChange={setRange} />
         </div>
       </div>
 
       <div className="flex gap-2.5">
         <input
           value={query}
+          maxLength={100}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="Поиск: имя, телефон или e-mail"
           className="h-12 w-full rounded-2xl border border-white/10 bg-black/30 px-4 text-sm text-white outline-none placeholder:text-white/30 focus:border-white/25"
@@ -159,22 +129,26 @@ export default function StaffAdminGuestsPage() {
             />
           ))}
         </div>
-      ) : filtered.length === 0 ? (
+      ) : users.length === 0 ? (
         <div className="rounded-[24px] border border-white/10 bg-white/[0.03] px-5 py-10 text-center">
           <div className="text-sm font-semibold text-white/80">
-            {q ? "Ничего не найдено" : "Пока нет зарегистрированных гостей"}
+            {search ? "Ничего не найдено" : "Пока нет зарегистрированных гостей"}
           </div>
           <div className="mx-auto mt-1.5 max-w-xs text-xs leading-5 text-white/45">
-            {q
+            {search
               ? "Измените запрос поиска."
               : "Гость появится здесь после регистрации в приложении."}
           </div>
         </div>
       ) : (
         <>
+          {limited ? (
+            <div className="px-1 text-xs text-white/45">Показаны первые {users.length} — уточните поиск</div>
+          ) : null}
+
           {/* Mobile: cards */}
           <div className="space-y-2.5 lg:hidden">
-            {filtered.map((u) => (
+            {users.map((u) => (
               <button
                 key={u.id}
                 type="button"
@@ -213,7 +187,7 @@ export default function StaffAdminGuestsPage() {
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((u) => (
+                {users.map((u) => (
                   <tr
                     key={u.id}
                     tabIndex={0}
@@ -252,7 +226,7 @@ export default function StaffAdminGuestsPage() {
       {cashbackFor ? (
         <GuestCashbackSheet
           guest={cashbackFor}
-          initialVenue={venue === "all" ? "nekazanka" : venue}
+          initialVenue={venue === "all" ? MAIN_ADMIN_VENUE : venue}
           onClose={() => setCashbackFor(null)}
           onChanged={() => void load()}
         />

@@ -5,7 +5,8 @@ import { usePathname, useRouter } from "next/navigation";
 import { useStaffSession } from "@/providers/staffSession";
 import { homeForRole, isStationRole } from "@/lib/staffRoles";
 import { getStaffMe, isStaffLoggedOut, LIST_TIMEOUT_MS, STAFF_UNAUTHORIZED_EVENT } from "@/lib/staffApi";
-import { ensureServiceWorker, rebindPushIfPossible } from "@/lib/staffPush";
+import { ensureServiceWorker } from "@/lib/pushPlatform";
+import { rebindPushIfPossible } from "@/lib/staffPush";
 import { setStaffVenueSlug } from "@/lib/venue";
 
 // Register the SW once per app launch (not only when the user taps "enable"):

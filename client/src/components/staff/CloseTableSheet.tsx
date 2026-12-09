@@ -4,6 +4,7 @@ import { useState } from "react";
 import { disconnectTable } from "@/lib/staffApi";
 import { useToast } from "@/providers/toast";
 import { StaffSheet } from "@/components/staff/StaffSheet";
+import { money } from "@/lib/shiftReportFormat";
 
 /**
  * «Закрыть стол»: the guests have paid and left — free the table. Asks first.
@@ -87,7 +88,7 @@ function CloseTableForm({
           <div className="mt-1 text-sm text-white/60">
             {target.waitingPayment
               ? "Гость ждёт оплату — сначала примите её."
-              : `Не оплачено: ${target.unpaidCzk.toLocaleString("cs-CZ")} Kč. Сначала примите оплату.`}
+              : `Не оплачено: ${money(target.unpaidCzk)}. Сначала примите оплату.`}
           </div>
           <button
             type="button"

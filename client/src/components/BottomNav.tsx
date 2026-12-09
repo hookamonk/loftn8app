@@ -22,6 +22,7 @@ function Icon({
     strokeWidth: 1.8,
     strokeLinecap: "round" as const,
     strokeLinejoin: "round" as const,
+    "aria-hidden": true,
   };
 
   if (name === "menu")
@@ -109,14 +110,14 @@ export function BottomNav() {
   const nav = useMemo(() => {
     if (!loading && !isAuthed) {
       return [
-        { href: "/menu", label: isCz ? "Menu" : "Menu", icon: "menu" as const },
+        { href: "/menu", label: "Menu", icon: "menu" as const },
         { href: "/call", label: isCz ? "Obsluha" : "Staff", icon: "call" as const },
         { href: "/auth", label: isCz ? "Přihlášení" : "Sign in", icon: "profile" as const },
       ];
     }
 
     return [
-      { href: "/menu", label: isCz ? "Menu" : "Menu", icon: "menu" as const },
+      { href: "/menu", label: "Menu", icon: "menu" as const },
       { href: "/cart", label: isCz ? "Účet" : "Bill", icon: "cart" as const },
       { href: "/call", label: isCz ? "Obsluha" : "Staff", icon: "call" as const },
       { href: "/profile", label: isCz ? "Profil" : "Profile", icon: "profile" as const },
@@ -124,21 +125,20 @@ export function BottomNav() {
   }, [loading, isAuthed, isCz]);
 
   return (
-    <div className="fixed bottom-0 left-0 right-0 z-50 pb-4">
+    // Clear of the iPhone home indicator in the installed app.
+    <nav
+      aria-label={isCz ? "Navigace" : "Navigation"}
+      className="fixed bottom-0 left-0 right-0 z-50 pb-[max(1rem,env(safe-area-inset-bottom))]"
+    >
       <div className="mx-auto max-w-md px-4">
         <div className="rounded-[26px] border border-white/10 bg-white/5 backdrop-blur-xl shadow-[0_10px_40px_rgba(0,0,0,0.45)]">
-          <div
-            className={[
-              "px-1",
-              nav.length === 2 ? "grid grid-cols-2" : nav.length === 3 ? "grid grid-cols-3" : "grid grid-cols-4",
-            ].join(" ")}
-          >
+          <div className={`grid px-1 ${nav.length === 3 ? "grid-cols-3" : "grid-cols-4"}`}>
             {nav.map((x) => (
               <Item key={x.href} href={x.href} label={x.label} icon={x.icon} />
             ))}
           </div>
         </div>
       </div>
-    </div>
+    </nav>
   );
 }

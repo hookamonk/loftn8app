@@ -1,29 +1,15 @@
 "use client";
 
-import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { getStaffMe, staffLogin, type ApiResult } from "@/lib/staffApi";
 import { homeForRole } from "@/lib/staffRoles";
 import { useStaffSession } from "@/providers/staffSession";
 import { ensureBackendWarm } from "@/lib/backendWarmup";
-import {
-  getStoredStaffVenueSlug,
-  getVenueCatalog,
-  setStaffVenueSlug,
-  type VenueSlug,
-} from "@/lib/venue";
-
-/** True only after hydration — the form reads localStorage, the server can't. */
-function useMounted() {
-  return useSyncExternalStore(
-    () => () => {},
-    () => true,
-    () => false
-  );
-}
+import { setStaffVenueSlug } from "@/lib/venue";
 
 function loginErrorText(r: Extract<ApiResult<unknown>, { ok: false }>) {
-  if (r.status === 0 || r.error === "NETWORK_ERROR") return "Нет связи с сервером. Проверьте интернет и попробуйте ещё раз.";
+  if (r.status === 0) return "Нет связи с сервером. Проверьте интернет и попробуйте ещё раз.";
   if (r.status === 429) return "Слишком много попыток входа. Подождите 15 минут и попробуйте снова.";
   if (r.status === 401) return "Неверный логин или пароль.";
   if (r.status >= 500) return "Сервер запускается. Подождите минуту и попробуйте ещё раз.";
@@ -31,17 +17,13 @@ function loginErrorText(r: Extract<ApiResult<unknown>, { ok: false }>) {
 }
 
 export default function StaffLoginPage() {
-  const mounted = useMounted();
-
   return (
     <main className="min-h-dvh w-full bg-[#07070a] text-white">
       <div className="staff-safe mx-auto flex min-h-dvh max-w-md items-center">
         <div className="w-full rounded-3xl border border-white/10 bg-white/[0.05] p-4">
           <div className="text-[11px] tracking-[0.18em] text-white/40">LOFT№8</div>
           <h1 className="mt-1 text-xl font-semibold">Вход для персонала</h1>
-          {/* Rendered only on the client: the chosen venue comes from this
-              device's storage, so the highlighted venue is always the real one. */}
-          {mounted ? <LoginForm /> : <div className="mt-4 h-[360px]" />}
+          <LoginForm />
         </div>
       </div>
     </main>
@@ -52,8 +34,6 @@ function LoginForm() {
   const router = useRouter();
   const { setStaff } = useStaffSession();
 
-  const venues = getVenueCatalog();
-  const [selectedVenue, setSelectedVenue] = useState<VenueSlug>(() => getStoredStaffVenueSlug() ?? "loft-zizkov");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [err, setErr] = useState<string | null>(null);
@@ -89,8 +69,7 @@ function LoginForm() {
     }
 
     setLoading(true);
-    setStaffVenueSlug(selectedVenue);
-    const r = await staffLogin(username.trim(), password, selectedVenue);
+    const r = await staffLogin(username.trim(), password);
     setLoading(false);
 
     if (!r.ok) {
@@ -99,8 +78,7 @@ function LoginForm() {
     }
 
     const staff = r.data.staff;
-    // The account decides the venue: if another venue was highlighted, the
-    // server still signs it in to its own one — every next request must say so.
+    // The account decides the venue: every next request says which one.
     if (staff.venueSlug) setStaffVenueSlug(staff.venueSlug);
     setStaff(staff);
 
@@ -116,26 +94,6 @@ function LoginForm() {
       {err ? (
         <div className="rounded-xl border border-red-500/20 bg-red-500/10 p-3 text-sm text-red-200">{err}</div>
       ) : null}
-
-      <div className="grid gap-1.5">
-        {venues.map((venue) => {
-          const active = selectedVenue === venue.slug;
-          return (
-            <button
-              key={venue.slug}
-              type="button"
-              aria-pressed={active}
-              onClick={() => setSelectedVenue(venue.slug)}
-              className={[
-                "h-11 w-full rounded-xl border px-4 text-left text-sm font-semibold transition",
-                active ? "border-white/20 bg-white text-black" : "border-white/10 bg-black/30 text-white/80",
-              ].join(" ")}
-            >
-              {venue.name}
-            </button>
-          );
-        })}
-      </div>
 
       <input
         className="h-11 w-full rounded-xl border border-white/10 bg-black/40 px-4 text-sm text-white outline-none placeholder:text-white/30 focus:border-white/25"

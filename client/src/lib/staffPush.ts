@@ -12,11 +12,6 @@ import {
   type PushPlatform,
 } from "@/lib/pushPlatform";
 
-// Platform helpers live in pushPlatform.ts (shared with the guest flow); they
-// are re-exported here so existing staff imports keep working unchanged.
-export type { PushPlatform };
-export { detectPlatform, ensureServiceWorker, isAppleMobile, isIosThirdPartyBrowser, isStandaloneMode };
-
 export type PushState =
   /** Browser has no Push API at all (very old browser, or iOS < 16.4). */
   | { status: "unsupported"; platform: PushPlatform; reason: string }
@@ -33,7 +28,7 @@ export type PushState =
 
 let cachedVapidKey: string | null = null;
 
-export async function getVapidKey(): Promise<ApiResult<{ publicKey: string }>> {
+async function getVapidKey(): Promise<ApiResult<{ publicKey: string }>> {
   if (cachedVapidKey) return { ok: true, data: { publicKey: cachedVapidKey } };
 
   const result = await fetchJson<{ publicKey: string }>("/staff/push/vapid-public-key");
@@ -41,7 +36,7 @@ export async function getVapidKey(): Promise<ApiResult<{ publicKey: string }>> {
   return result;
 }
 
-export async function subscribePush(sub: PushSubscription): Promise<ApiResult<{ ok: true }>> {
+async function subscribePush(sub: PushSubscription): Promise<ApiResult<{ ok: true }>> {
   const json = sub.toJSON();
 
   return fetchJson<{ ok: true }>("/staff/push/subscribe", {
@@ -102,7 +97,7 @@ export async function getPushState(): Promise<PushState> {
   return { status: "on", platform };
 }
 
-export type EnablePushResult =
+type EnablePushResult =
   | { ok: true }
   | { ok: false; state: PushState }
   | { ok: false; error: string };
@@ -168,8 +163,8 @@ export async function enablePush(): Promise<EnablePushResult> {
 
     try {
       sub = await subscribeOnce(reg, keyRes.data.publicKey);
-    } catch (e: any) {
-      return { ok: false, error: e?.message || "SUBSCRIBE_FAILED" };
+    } catch (e) {
+      return { ok: false, error: (e as { message?: string } | null)?.message || "SUBSCRIBE_FAILED" };
     }
   }
 
@@ -272,5 +267,28 @@ async function rebindPush(registration?: ServiceWorkerRegistration | null): Prom
     await subscribePush(sub);
   } catch {
     // ignore — the «Включить» button stays as the manual way
+  }
+}
+
+/**
+ * Station screen: an order already on screen no longer needs its lock-screen
+ * notification — staff ones stay until dismissed and would pile up all shift.
+ * Fresh ones are left alone, so their sound is never cut short.
+ */
+export async function closeSeenTicketNotifications(minAgeMs: number): Promise<void> {
+  try {
+    if (!("serviceWorker" in navigator)) return;
+    const reg = await navigator.serviceWorker.getRegistration(SW_URL);
+    if (!reg) return;
+    const now = Date.now();
+    for (const n of await reg.getNotifications()) {
+      // Safari gets a tag of its own per alert; the worker keeps the server's in data.
+      const data = (n.data ?? {}) as { tag?: string; ts?: number };
+      if (!(data.tag ?? n.tag).startsWith("ticket")) continue;
+      if (typeof data.ts === "number" && now - data.ts < minAgeMs) continue;
+      n.close();
+    }
+  } catch {
+    // not supported — the notifications just stay
   }
 }

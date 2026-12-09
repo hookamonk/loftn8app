@@ -8,6 +8,8 @@ export type MenuItem = {
   imageUrl?: string | null;
   /** Staff menu: the station that makes it when not its category's (a dessert the bar serves). */
   station?: MenuSection | null;
+  /** Staff menu: the Russian name the waiters' search knows it by. */
+  nameRu?: string | null;
 };
 
 export type MenuSection = "DISHES" | "DRINKS" | "HOOKAH";
@@ -88,9 +90,6 @@ export type AccountOverviewResponse = {
     createdAt: string;
   };
   loyalty: {
-    availableCzk: number;
-    pendingCzk: number;
-    nextAvailableAt: string | null;
     cashbackPercent: number;
     history: AccountLoyaltyEntry[];
   };

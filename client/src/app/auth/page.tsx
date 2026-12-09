@@ -1,12 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useRouter } from "next/navigation";
-import { api, errorText } from "@/lib/api";
+import { api } from "@/lib/api";
 import { ensureBackendWarm } from "@/lib/backendWarmup";
-import { markAnonBypassAuthOnce } from "@/lib/guestFlow";
+import { markAnonBypassAuthOnce, readLastEmail, rememberEmail } from "@/lib/guestFlow";
 import { beginGuestPushOptIn, completeGuestPushOptIn } from "@/lib/guestPush";
-import { guestErrorText } from "@/lib/guestErrors";
+import { errorCode, guestErrorText } from "@/lib/guestErrors";
 import { getVenueName } from "@/lib/venue";
 import { useToast } from "@/providers/toast";
 import { useAuth } from "@/providers/auth";
@@ -34,87 +34,17 @@ import type { GuestUser } from "@/types";
 type Mode = "register" | "login" | "forgot";
 type Step = "form" | "code";
 
-// The last e-mail that signed in on this device — a returning guest whose
-// session expired gets «Sign in» with it filled in instead of «Register».
-const LAST_EMAIL_KEY = "loftn8LastGuestEmail";
-
-function readLastEmail() {
-  try {
-    return window.localStorage.getItem(LAST_EMAIL_KEY) ?? "";
-  } catch {
-    return "";
-  }
-}
-
-function rememberEmail(value: string | null | undefined) {
-  try {
-    if (value) window.localStorage.setItem(LAST_EMAIL_KEY, value);
-  } catch {
-    // storage unavailable — nothing to remember
-  }
-}
-
 function isValidEmail(value: string) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
 }
 
+// Where the page may send the guest after signing in: the app's own screens
+// only. Anything else (`/\evil.example`, `/%09/…`) would leave the site.
+const NEXT_PATHS = new Set(["/menu", "/cart", "/call", "/profile", "/cabinet"]);
+
 function sanitizeNextPath(raw: string | null | undefined) {
   const value = String(raw ?? "").trim();
-  if (!value.startsWith("/") || value.startsWith("//")) return "/menu";
-  if (value === "/auth") return "/menu";
-  return value;
-}
-
-function humanError(message: string, isCz: boolean, error?: unknown) {
-  const raw = String(message || "");
-
-  if (raw.includes("ACCOUNT_EXISTS"))
-    return isCz
-      ? "Účet s tímto e-mailem už máte. Zadejte své heslo, nebo si ho obnovte."
-      : "You already have an account with this e-mail. Enter your password or reset it.";
-  if (raw.includes("NO_ACCOUNT"))
-    return isCz ? "Účet nebyl nalezen. Zaregistrujte se." : "Account not found. Please register.";
-  if (raw.includes("PASSWORD_INVALID"))
-    return isCz ? "Nesprávné heslo. Zkuste to znovu, nebo si heslo obnovte." : "Incorrect password. Try again or reset it.";
-  if (raw.includes("PASSWORD_NOT_SET"))
-    return isCz
-      ? "Tento účet nemá heslo. Přihlaste se přes Google nebo Apple, nebo si heslo nastavte."
-      : "This account has no password. Sign in with Google or Apple, or set a password.";
-  if (raw.includes("SOCIAL_CONFLICT"))
-    return isCz
-      ? "Tento e-mail je propojený s jiným účtem Google / Apple."
-      : "This e-mail is linked to a different Google / Apple account.";
-  if (raw.includes("SOCIAL_TOKEN_INVALID") || raw.includes("SOCIAL_DISABLED"))
-    return isCz ? "Přihlášení se nezdařilo. Zkuste to znovu." : "Sign-in failed. Please try again.";
-  if (raw.includes("OTP_TOO_MANY_ATTEMPTS"))
-    return isCz ? "Příliš mnoho pokusů. Vyžádejte si nový kód." : "Too many attempts. Request a new code.";
-  if (raw.includes("OTP_INVALID")) return isCz ? "Neplatný kód." : "Invalid code.";
-  if (raw.includes("OTP_NOT_FOUND"))
-    return isCz ? "Kód vypršel. Vyžádejte si nový." : "The code expired. Request a new one.";
-  if (raw.includes("RATE_LIMITED"))
-    return isCz
-      ? "Příliš mnoho pokusů. Zkuste to prosím za pár minut."
-      : "Too many attempts. Please try again in a few minutes.";
-  if (raw.includes("EMAIL_NOT_CONFIGURED"))
-    return isCz
-      ? "Odesílání e-mailů zatím nefunguje. Řekněte to prosím obsluze."
-      : "Email delivery isn't working. Please tell the staff.";
-  if (raw.includes("EMAIL_SEND_FAILED"))
-    return isCz
-      ? "Kód se nepodařilo odeslat. Zkuste to prosím znovu."
-      : "We couldn't send the code. Please try again.";
-  if (raw.includes("EMAIL_INVALID")) return isCz ? "Neplatný e-mail." : "Invalid email.";
-  if (raw.includes("EMAIL_REQUIRED")) return isCz ? "Zadejte e-mail." : "Enter your email.";
-  if (raw.includes("CONSENT_REQUIRED"))
-    return isCz ? "Musíte souhlasit se zpracováním údajů." : "You must agree to data processing.";
-  if (raw.includes("NAME_REQUIRED")) return isCz ? "Zadejte jméno." : "Enter your name.";
-  if (raw.includes("VALIDATION_ERROR") || raw.includes("HTTP 400"))
-    return isCz ? "Zkontrolujte zadané údaje." : "Please check the details you entered.";
-  if (raw.includes("Failed to fetch") || raw.includes("Request failed") || raw.includes("HTTP 5"))
-    return isCz ? "Nepodařilo se spojit se serverem. Zkuste to znovu." : "Couldn't reach the server. Please try again.";
-
-  // Anything else (no connection, timeout, …): the shared guest wording.
-  return guestErrorText(error, isCz);
+  return NEXT_PATHS.has(value) ? value : "/menu";
 }
 
 function Input({
@@ -195,6 +125,8 @@ export default function AuthPage() {
   const [pendingSocial, setPendingSocial] = useState<SocialToken | null>(null);
   const [socialConsent, setSocialConsent] = useState(false);
 
+  const anonTitleId = useId();
+  const socialTitleId = useId();
   useEscapeToClose(anonOpen, () => setAnonOpen(false));
   useEscapeToClose(!!pendingSocial, () => setPendingSocial(null));
 
@@ -235,19 +167,19 @@ export default function AuthPage() {
   };
 
   const fail = (error: unknown) => {
-    const raw = errorText(error);
-    const message = humanError(raw, isCz, error);
+    const code = errorCode(error);
+    const message = guestErrorText(error, isCz);
     setErr(message);
 
-    if (raw.includes("ACCOUNT_EXISTS")) {
+    if (code === "ACCOUNT_EXISTS") {
       setSuggested("forgot");
       setStep("form");
     }
-    if (raw.includes("NO_ACCOUNT")) {
+    if (code === "NO_ACCOUNT") {
       setSuggested("register");
       setStep("form");
     }
-    if (raw.includes("PASSWORD_INVALID") || raw.includes("PASSWORD_NOT_SET")) {
+    if (code === "PASSWORD_INVALID" || code === "PASSWORD_NOT_SET") {
       setSuggested("forgot");
     }
 
@@ -331,7 +263,7 @@ export default function AuthPage() {
         });
         showCodeSent(result);
       } catch (error) {
-        if (!errorText(error).includes("ACCOUNT_EXISTS")) throw error;
+        if (errorCode(error) !== "ACCOUNT_EXISTS") throw error;
 
         // The guest already has an account (signed out, typed into «Register»).
         // The password they just typed is most likely theirs — try it.
@@ -346,7 +278,7 @@ export default function AuthPage() {
           setPassword("");
           // A Google / Apple account without a password says so; anything else
           // is "you already have an account — enter your password or reset it".
-          throw errorText(loginError).includes("PASSWORD_NOT_SET") ? loginError : error;
+          throw errorCode(loginError) === "PASSWORD_NOT_SET" ? loginError : error;
         }
       }
     } catch (error) {
@@ -373,7 +305,7 @@ export default function AuthPage() {
       await signedIn(result.user, isCz ? "Přihlášeno" : "Signed in");
       if (pushOptIn) void completeGuestPushOptIn(pushOptIn, lang);
     } catch (error) {
-      if (errorText(error).includes("CONSENT_REQUIRED") && !consentGiven) {
+      if (errorCode(error) === "CONSENT_REQUIRED" && !consentGiven) {
         // New guest: one more tap with the consent ticked.
         setSocialConsent(consent);
         setPendingSocial(social);
@@ -461,9 +393,10 @@ export default function AuthPage() {
     <main className="min-h-dvh bg-[radial-gradient(80%_60%_at_50%_0%,rgba(255,255,255,0.07),transparent_60%)]">
       {anonOpen ? (
         <div
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-4 backdrop-blur-sm sm:items-center"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] backdrop-blur-sm sm:items-center"
           role="dialog"
           aria-modal="true"
+          aria-labelledby={anonTitleId}
           onClick={() => setAnonOpen(false)}
         >
           <div
@@ -472,7 +405,7 @@ export default function AuthPage() {
           >
             <div className="grid h-12 w-12 place-items-center rounded-2xl bg-gold/15 text-xl text-amber-200">★</div>
 
-            <div className="mt-4 text-lg font-semibold text-white">
+            <div id={anonTitleId} className="mt-4 text-lg font-semibold text-white">
               {isCz ? "Pokračovat bez registrace?" : "Continue without an account?"}
             </div>
 
@@ -496,16 +429,19 @@ export default function AuthPage() {
 
       {pendingSocial ? (
         <div
-          className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-4 backdrop-blur-sm sm:items-center"
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] backdrop-blur-sm sm:items-center"
           role="dialog"
           aria-modal="true"
+          aria-labelledby={socialTitleId}
           onClick={() => setPendingSocial(null)}
         >
           <div
             className="w-full max-w-md rounded-3xl border border-white/10 bg-[rgba(20,20,20,0.97)] p-5 shadow-[0_24px_80px_rgba(0,0,0,0.6)]"
             onClick={(event) => event.stopPropagation()}
           >
-            <div className="text-lg font-semibold text-white">{isCz ? "Ještě jeden krok" : "One more step"}</div>
+            <div id={socialTitleId} className="text-lg font-semibold text-white">
+              {isCz ? "Ještě jeden krok" : "One more step"}
+            </div>
             <label className="mt-4 flex cursor-pointer items-start gap-3 text-sm leading-5 text-white/80">
               <input
                 type="checkbox"
@@ -534,7 +470,7 @@ export default function AuthPage() {
         </div>
       ) : null}
 
-      <div className="mx-auto flex min-h-dvh max-w-md flex-col justify-center px-4 py-10">
+      <div className="mx-auto flex min-h-dvh max-w-md flex-col justify-center px-4 pb-10 pt-[calc(env(safe-area-inset-top)_+_2.5rem)]">
         <div className="mb-5 flex flex-col items-center">
           <div className="mb-3 grid h-16 w-16 place-items-center rounded-2xl border border-white/10 bg-white/5">
             <img src="/logo.svg" alt="LOFT№8" className="h-10 w-10 opacity-90" />

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ADMIN_VENUES_WITH_ALL,
   getAdminSummary,
@@ -9,51 +9,8 @@ import {
   type AdminVenueScope,
 } from "@/lib/staffApi";
 import { useStaffSession } from "@/providers/staffSession";
-
-const VENUES = ADMIN_VENUES_WITH_ALL;
-
-const RANGES: Array<{ key: AdminRange; label: string }> = [
-  { key: "today", label: "День" },
-  { key: "week", label: "Неделя" },
-  { key: "month", label: "Месяц" },
-  { key: "all", label: "Всё время" },
-];
-
-function money(czk: number) {
-  return `${Math.round(czk).toLocaleString("cs-CZ")} Kč`;
-}
-
-function Segmented<T extends string>({
-  value,
-  options,
-  onChange,
-}: {
-  value: T;
-  options: Array<{ key: T; label: string }>;
-  onChange: (key: T) => void;
-}) {
-  return (
-    <div className="flex flex-wrap gap-2">
-      {options.map((o) => {
-        const active = o.key === value;
-        return (
-          <button
-            key={o.key}
-            onClick={() => onChange(o.key)}
-            className={[
-              "rounded-2xl border px-4 py-2 text-sm font-semibold transition",
-              active
-                ? "border-white/20 bg-white text-black"
-                : "border-white/10 bg-white/5 text-white/70 hover:bg-white/10 hover:text-white",
-            ].join(" ")}
-          >
-            {o.label}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
+import { money } from "@/lib/shiftReportFormat";
+import { ADMIN_RANGES, Segmented } from "./adminUi";
 
 function StatCard({ title, value, hint }: { title: string; value: string; hint?: string }) {
   return (
@@ -74,11 +31,15 @@ export default function StaffAdminStatsPage() {
   const [data, setData] = useState<AdminSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
+  // Filters tapped quickly: a slower answer for an older one never shows.
+  const loadSeqRef = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setErr(null);
     const r = await getAdminSummary(range, venue);
+    if (seq !== loadSeqRef.current) return;
     if (!r.ok) {
       setErr(r.error || "Не удалось загрузить статистику");
       setLoading(false);
@@ -89,6 +50,7 @@ export default function StaffAdminStatsPage() {
   }, [range, venue]);
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- loads on every filter change; stale answers are dropped
     void load();
   }, [load]);
 
@@ -106,11 +68,11 @@ export default function StaffAdminStatsPage() {
       <div className="rounded-[24px] border border-white/10 bg-white/[0.05] p-5 space-y-4">
         <div>
           <div className="mb-2 text-xs uppercase tracking-[0.14em] text-white/45">Точка</div>
-          <Segmented value={venue} options={VENUES} onChange={setVenue} />
+          <Segmented value={venue} options={ADMIN_VENUES_WITH_ALL} onChange={setVenue} />
         </div>
         <div>
           <div className="mb-2 text-xs uppercase tracking-[0.14em] text-white/45">Период</div>
-          <Segmented value={range} options={RANGES} onChange={setRange} />
+          <Segmented value={range} options={ADMIN_RANGES} onChange={setRange} />
         </div>
       </div>
 

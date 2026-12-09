@@ -47,6 +47,7 @@ export default function ShiftReportPage() {
   }, [params.shiftId]);
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- loads the report (async) when the page opens
     void load();
   }, [load]);
 
@@ -157,9 +158,12 @@ export default function ShiftReportPage() {
                   <span className="text-sm font-semibold tabular-nums text-white">{money(s.totalCzk)}</span>
                 </div>
                 <div className="mt-1 text-xs text-white/55">
-                  {s.itemsQty} поз. · {s.tickets} чек. · принятие {minutes(s.avgAcceptSec)} · готово {minutes(s.avgReadySec)} · до гостя{" "}
-                  {minutes(s.avgServedSec)}
-                  {s.notFinished ? ` · не выдано: ${s.notFinished}` : ""}
+                  {s.itemsQty} поз. · {s.tickets} чек.
+                  {/* «Принять» is the kitchen's only (the bar and the hookahs take orders at once). */}
+                  {s.avgAcceptSec !== null ? ` · принятие ${minutes(s.avgAcceptSec)}` : ""} · готово {minutes(s.avgReadySec)}
+                  {/* Only older shifts, from before «Готово» meant on its way to the guest. */}
+                  {s.avgServedSec !== s.avgReadySec ? ` · до гостя ${minutes(s.avgServedSec)}` : ""}
+                  {s.notFinished ? ` · не готово: ${s.notFinished}` : ""}
                 </div>
               </div>
             ))}

@@ -6,9 +6,10 @@ import { api } from "@/lib/api";
 import type { MenuResponse, MenuCategory, MenuItem, MenuSection } from "@/types";
 import { useToast } from "@/providers/toast";
 import { RequireTable } from "@/components/RequireTable";
+import { PromoPopup } from "@/components/PromoPopup";
 import { useAuth } from "@/providers/auth";
 import { useGuestFeed } from "@/providers/guestFeed";
-import { getVenueName, getVenueSlug } from "@/lib/venue";
+import { getStoredVenueSlug, getVenueName } from "@/lib/venue";
 import { beginGuestPushOptIn, completeGuestPushOptIn } from "@/lib/guestPush";
 import { guestErrorText } from "@/lib/guestErrors";
 import { useI18n } from "@/providers/i18n";
@@ -138,7 +139,8 @@ export default function Page() {
 function MenuPage() {
   const { isCz, ready, lang } = useI18n();
   const venueName = ready ? getVenueName() : "LOFT№8";
-  const venueSlug = ready ? getVenueSlug() : null;
+  // No venue on this phone (no QR scanned): no menu request — the screen says «scan the QR».
+  const venueSlug = ready ? getStoredVenueSlug() : null;
 
   // Show Czech content when CZ is selected, fall back to the base (English) text.
   const tName = (it: { name: string; nameCs?: string | null }) => (isCz ? it.nameCs || it.name : it.name);
@@ -162,10 +164,13 @@ function MenuPage() {
   const [calling, setCalling] = useState(false);
 
   const { push } = useToast();
-  const { me } = useAuth();
+  const { me, loading: authLoading } = useAuth();
   const { feed, refresh } = useGuestFeed();
   const router = useRouter();
   const isRegistered = Boolean(me?.authenticated);
+  // Known to be signed out (not just "not answered yet"): only then the
+  // button asks to register.
+  const signedOut = !authLoading && !isRegistered;
 
   // The button mirrors the REAL state of the request, so the guest is never
   // told "waiter called" when the request has already been handled (or the
@@ -266,7 +271,7 @@ function MenuPage() {
     return map;
   }, [cats]);
 
-  const sectionGroups = groupsBySection.get(activeSection) ?? [];
+  const sectionGroups = useMemo(() => groupsBySection.get(activeSection) ?? [], [groupsBySection, activeSection]);
 
   const activeGroupKey = useMemo(() => {
     const active = cats.find((c) => c.id === activeCatId) ?? null;
@@ -319,11 +324,12 @@ function MenuPage() {
   const isSearching = q.trim().length > 0;
 
   const callWaiter = async () => {
-    if (calling || waiterCalled) return;
+    // Not known yet whether the guest is signed in: the button waits.
+    if (calling || waiterCalled || authLoading) return;
 
     // Unregistered guests get the menu only — ordering (calling the waiter)
     // requires an account.
-    if (!isRegistered) {
+    if (signedOut) {
       push({
         kind: "info",
         title: isCz ? "Vyžaduje registraci" : "Registration required",
@@ -344,11 +350,8 @@ function MenuPage() {
     try {
       await api("/calls", { method: "POST", body: JSON.stringify({ type: "WAITER" }) });
       await refresh();
-      push({
-        kind: "success",
-        title: isCz ? "Obsluha přivolána" : "Waiter called",
-        message: isCz ? "Číšník je na cestě k vašemu stolu." : "A waiter is on the way to your table.",
-      });
+      // Only called: «on the way» comes once staff take the request.
+      push({ kind: "success", title: isCz ? "Obsluha přivolána" : "Waiter called" });
       void completeGuestPushOptIn(pushOptIn, lang);
     } catch (e: unknown) {
       push({
@@ -368,13 +371,14 @@ function MenuPage() {
 
   return (
     <RequireTable>
+      <PromoPopup />
       <main className="mx-auto max-w-md px-4 pb-40 pt-4">
         <div className="mb-3.5 pr-24">
           <h1 className="text-xl font-semibold text-white">Menu</h1>
           <div className="mt-0.5 text-[11px] tracking-[0.18em] text-white/35">{venueName}</div>
         </div>
 
-        <div className="sticky top-0 z-30 -mx-1 rounded-2xl border border-white/10 bg-[#0c0c11]/95 p-2.5 shadow-[0_10px_32px_rgba(0,0,0,0.45)] backdrop-blur-xl">
+        <div className="sticky top-[env(safe-area-inset-top)] z-30 -mx-1 rounded-2xl border border-white/10 bg-[#0c0c11]/95 p-2.5 shadow-[0_10px_32px_rgba(0,0,0,0.45)] backdrop-blur-xl">
           <div className="relative">
             <svg
               className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-white/40"
@@ -382,11 +386,13 @@ function MenuPage() {
               fill="none"
               stroke="currentColor"
               strokeWidth="2"
+              aria-hidden="true"
             >
               <circle cx="11" cy="11" r="7" />
               <path d="m20 20-3-3" strokeLinecap="round" />
             </svg>
             <input
+              aria-label={isCz ? "Hledat v menu" : "Search the menu"}
               className="w-full rounded-xl border border-white/10 bg-black/30 py-2.5 pl-10 pr-4 text-sm text-white placeholder:text-white/40 outline-none focus:border-white/25"
               placeholder={isCz ? "Hledat v menu…" : "Search the menu…"}
               value={q}
@@ -410,7 +416,7 @@ function MenuPage() {
             </div>
           ) : null}
 
-          {/* Sections — сегмент-контрол (равные доли, без скролла) */}
+          {/* Sections: a segmented control (equal widths, no scrolling) */}
           {availableSections.length > 1 ? (
             <div className="mt-3 flex gap-1 rounded-2xl border border-white/10 bg-black/30 p-1">
               {availableSections.map((s) => (
@@ -434,7 +440,7 @@ function MenuPage() {
             </div>
           ) : null}
 
-          {/* Groups — чипсы (горизонтальный скролл) */}
+          {/* Groups: chips (scroll sideways) */}
           {sectionGroups.length > 1 ? (
             <div className="mt-2 flex gap-2 overflow-x-auto pb-0.5 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               {sectionGroups.map((g) => (
@@ -452,7 +458,7 @@ function MenuPage() {
             </div>
           ) : null}
 
-          {/* Subcategories — чипсы вместо select */}
+          {/* Subcategories: chips */}
           {showSubDropdown && activeGroup ? (
             <div className="mt-2 flex gap-2 overflow-x-auto pb-0.5 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               {activeGroup.cats.map((c) => {
@@ -491,7 +497,7 @@ function MenuPage() {
                     {i.imageUrl ? (
                       <img
                         src={i.imageUrl}
-                        alt={i.name}
+                        alt={tName(i)}
                         loading="lazy"
                         className="h-full w-full object-cover transition-transform duration-300 hover:scale-105"
                         onError={(e) => {
@@ -535,10 +541,10 @@ function MenuPage() {
 
       {/* The only action on this screen: get a waiter to the table. Sits just
           above the tab bar and reflects the LIVE state of the request. */}
-      <div className="pointer-events-none fixed inset-x-0 bottom-[100px] z-40 flex justify-center px-4">
+      <div className="pointer-events-none fixed inset-x-0 bottom-[calc(max(1rem,env(safe-area-inset-bottom))_+_84px)] z-40 flex justify-center px-4">
         <button
           type="button"
-          disabled={calling || (isRegistered && waiterCalled)}
+          disabled={calling || authLoading || (isRegistered && waiterCalled)}
           onClick={() => void callWaiter()}
           className={[
             "pointer-events-auto inline-flex h-12 max-w-full items-center justify-center gap-2 rounded-full px-6",
@@ -549,13 +555,19 @@ function MenuPage() {
               : "bg-white text-black hover:bg-white/90 disabled:opacity-70",
           ].join(" ")}
         >
-          {!isRegistered ? (
+          {signedOut ? (
             <>
               <BellIcon />
               <span className="truncate">{isCz ? "Zaregistrovat se a objednat" : "Register to order"}</span>
             </>
           ) : calling ? (
             <span className="truncate">{isCz ? "Voláme…" : "Calling…"}</span>
+          ) : !isRegistered ? (
+            // Not known yet whether the guest is signed in: the plain label, disabled.
+            <>
+              <BellIcon />
+              <span className="truncate">{isCz ? "Zavolat obsluhu" : "Call the waiter"}</span>
+            </>
           ) : waiterOnTheWay ? (
             <>
               <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-emerald-400" />

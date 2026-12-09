@@ -26,20 +26,13 @@ export function isAlertKind(kind?: string | null): kind is StaffAlertKind {
   return !!kind && ALERT_KINDS.has(kind);
 }
 
-export type StaffPushPayload = {
-  title?: string;
-  body?: string;
-  url?: string;
-  tag?: string;
-  ts?: number;
+/** One alert to sound: its kind picks the tune, its tag dedupes it. */
+type AlertPayload = {
   kind?: StaffAlertKind;
-  message?: string | null;
+  tag?: string;
   tableCode?: string | null;
   /** HOOKAH plays the hookah tunes (the bar tablet hears drinks and hookahs). */
   station?: MenuSection | null;
-  venueId?: number | null;
-  venueSlug?: string | null;
-  vibrate?: number[];
 };
 
 let audioCtx: AudioContext | null = null;
@@ -98,10 +91,6 @@ export async function primeAlerts(): Promise<void> {
   }
 }
 
-export async function armAudio(): Promise<void> {
-  return primeAlerts();
-}
-
 /**
  * Browsers only allow sound after a tap, and iOS suspends audio again when the
  * app goes to the background. Screens that must be heard check this and ask
@@ -111,7 +100,7 @@ export function isAudioArmed() {
   return primed && audioCtx?.state === "running";
 }
 
-export function vibrate(pattern: number[] = [160, 80, 160]) {
+function vibrate(pattern: number[]) {
   try {
     if (typeof navigator !== "undefined" && "vibrate" in navigator) {
       navigator.vibrate?.(pattern);
@@ -129,7 +118,7 @@ function cleanupRecentAlerts(now: number) {
   }
 }
 
-function alertKey(payload?: StaffPushPayload) {
+function alertKey(payload?: AlertPayload) {
   // Prefer the stable per-entity tag (e.g. `call_new:<id>`): the SAME event
   // arriving via BOTH web-push and SSE shares one tag → one beep, while two
   // DISTINCT calls/orders (different ids → different tags) always beep
@@ -139,7 +128,7 @@ function alertKey(payload?: StaffPushPayload) {
   return parts.join("|");
 }
 
-function shouldFire(payload?: StaffPushPayload) {
+function shouldFire(payload?: AlertPayload) {
   const now = Date.now();
   cleanupRecentAlerts(now);
 
@@ -171,7 +160,7 @@ function hookahPatternFor(kind?: StaffAlertKind): { tones: number[]; gain: numbe
   }
 }
 
-function tonePatternFor(payload?: StaffPushPayload): { tones: number[]; gain: number } {
+function tonePatternFor(payload?: AlertPayload): { tones: number[]; gain: number } {
   if (payload?.station === "HOOKAH") {
     const hookah = hookahPatternFor(payload.kind);
     if (hookah) return hookah;
@@ -201,7 +190,7 @@ function tonePatternFor(payload?: StaffPushPayload): { tones: number[]; gain: nu
 
 // Louder and longer on station tablets: a square wave carries over kitchen
 // noise, and the pattern repeats (the reminder three times).
-function stationPatternFor(payload?: StaffPushPayload) {
+function stationPatternFor(payload?: AlertPayload) {
   const { tones } = tonePatternFor(payload);
   switch (payload?.kind) {
     case "TICKET_REMINDER":
@@ -220,7 +209,7 @@ const GAP_BETWEEN_ALERTS_S = 0.3;
 const MAX_ALERT_DELAY_S = 8;
 let soundFreeAt = 0;
 
-function play(ctx: AudioContext, payload?: StaffPushPayload) {
+function play(ctx: AudioContext, payload?: AlertPayload) {
   const station = stationProfile;
   const { tones, gain: peak, repeats } = station
     ? stationPatternFor(payload)
@@ -259,7 +248,11 @@ function play(ctx: AudioContext, payload?: StaffPushPayload) {
   }
 }
 
-export function beep(payload?: StaffPushPayload) {
+// Waking the audio can wait for the next tap: an alert older than this by
+// then is dropped, never played in a burst with everything missed meanwhile.
+const STALE_ALERT_MS = 3000;
+
+function beep(payload?: AlertPayload) {
   try {
     const ctx = getAudioCtx();
     if (!ctx) return;
@@ -268,9 +261,10 @@ export function beep(payload?: StaffPushPayload) {
       // A station tablet must not stay silent because Android paused the
       // audio while the app was in the background: wake it and then play.
       // An installed app is allowed to do this without a tap.
+      const queuedAt = Date.now();
       void primeAlerts()
         .then(() => {
-          if (isAudioArmed()) play(ctx, payload);
+          if (isAudioArmed() && Date.now() - queuedAt <= STALE_ALERT_MS) play(ctx, payload);
         })
         .catch(() => {});
       return;
@@ -283,8 +277,8 @@ export function beep(payload?: StaffPushPayload) {
   }
 }
 
-export function fireInAppAlert(payload?: StaffPushPayload) {
+export function fireInAppAlert(payload?: AlertPayload) {
   if (!shouldFire(payload)) return;
-  vibrate(payload?.vibrate ?? DEFAULT_VIBRATE);
+  vibrate(DEFAULT_VIBRATE);
   beep(payload);
 }

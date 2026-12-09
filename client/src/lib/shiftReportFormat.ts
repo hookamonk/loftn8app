@@ -1,16 +1,25 @@
-/** Formatting shared by the shift report and the shift lists. */
+/** Formatting shared by the staff screens, the shift report and the shift lists. */
+
+// Times are the venue's, whatever zone the phone is set to.
+const VENUE_TIME_ZONE = "Europe/Prague";
 
 export function money(czk: number) {
   return `${Math.round(czk).toLocaleString("cs-CZ")} Kč`;
 }
 
+/** «14:05» in the venue's time. */
 export function clock(iso: string | null | undefined) {
   if (!iso) return "—";
-  return new Date(iso).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+  return new Date(iso).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", timeZone: VENUE_TIME_ZONE });
 }
 
 export function dayLabel(iso: string) {
-  return new Date(iso).toLocaleDateString("ru-RU", { weekday: "short", day: "2-digit", month: "2-digit" });
+  return new Date(iso).toLocaleDateString("ru-RU", {
+    weekday: "short",
+    day: "2-digit",
+    month: "2-digit",
+    timeZone: VENUE_TIME_ZONE,
+  });
 }
 
 export function shiftSpan(openedAt: string, closedAt: string | null) {

@@ -1,34 +1,25 @@
 "use client";
 
 import { useEffect } from "react";
-import { fireInAppAlert, type StaffAlertKind } from "@/lib/staffAlerts";
 import type { MenuSection } from "@/types";
 import { getStaffVenueSlug, resolveVenueSlug } from "@/lib/venue";
 
-export type StaffPushPayload = {
-  title?: string;
-  body?: string;
-  url?: string;
+/** What the service worker posts to open staff pages (see public/sw.js). */
+type StaffPushPayload = {
+  kind?: string;
   tag?: string;
-  ts?: number;
-  kind?: StaffAlertKind;
   tableCode?: string | null;
   station?: MenuSection | null;
   /** Tapped notification (not a new alert): refresh only, no sound. */
   opened?: boolean;
-  venueId?: number | null;
   venueSlug?: string | null;
 };
 
 /**
- * `inAppAlert: false` leaves the sound to the caller (the station screen
- * dedupes push, live channel and its own polling in one place).
+ * Web push received while a staff page is open. The page decides about the
+ * sound itself (it dedupes push, the live channel and its own refresh).
  */
-export function useStaffPushEvents(
-  onEvent?: (p: StaffPushPayload) => void,
-  opts?: { inAppAlert?: boolean }
-) {
-  const inAppAlert = opts?.inAppAlert ?? true;
+export function useStaffPushEvents(onEvent: (p: StaffPushPayload) => void) {
   useEffect(() => {
     if (!("serviceWorker" in navigator)) return;
 
@@ -42,14 +33,10 @@ export function useStaffPushEvents(
         return;
       }
 
-      if (inAppAlert && !payload.opened && document.visibilityState === "visible") {
-        fireInAppAlert(payload);
-      }
-
-      onEvent?.(payload);
+      onEvent(payload);
     };
 
     navigator.serviceWorker.addEventListener("message", handler);
     return () => navigator.serviceWorker.removeEventListener("message", handler);
-  }, [onEvent, inAppAlert]);
+  }, [onEvent]);
 }

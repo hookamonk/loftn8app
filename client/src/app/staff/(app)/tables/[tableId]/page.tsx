@@ -5,31 +5,35 @@ import { useRouter } from "next/navigation";
 import { CloseTableSheet, type CloseTableTarget } from "@/components/staff/CloseTableSheet";
 import { TableItemsSheet, type TableItemsTarget } from "@/components/staff/TableItemsSheet";
 import { GuestSheet } from "@/components/staff/GuestSheet";
-import { PaySheet } from "@/components/staff/PaySheet";
+import { PaySheet, type PaySheetTarget } from "@/components/staff/PaySheet";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import {
   cancelPayment,
   confirmPayment,
   getActiveTableDetails,
+  isNoAnswer,
   isNoShift,
   type StaffActiveTableDetails,
 } from "@/lib/staffApi";
 import { usePolling } from "@/lib/usePolling";
+import { useLatestLoad } from "@/lib/useLatestLoad";
 import { useScreenRefresh } from "@/lib/staffScreenRefresh";
-import { emitStaffLiveSync, subscribeStaffLiveSync } from "@/lib/staffLiveSync";
+import { emitStaffLiveSync } from "@/lib/staffLiveSync";
 import { useToast } from "@/providers/toast";
 import { useStaffSession } from "@/providers/staffSession";
 import { canCancelItems } from "@/lib/staffRoles";
 import { OrderComposer } from "@/components/staff/OrderComposer";
 import { CancelItemSheet, type CancelTarget } from "@/components/staff/CancelItemSheet";
+import { PickBox, QtyStepper, useLinePicks } from "@/components/staff/LinePicks";
 
 /**
  * Everything a waiter needs at a table, on one screen: what is unpaid right
  * now, one button to settle it, and — when the guest started the payment from
  * their own phone — one button to confirm it. Regulars who didn't scan are
  * attached by name («Гости»); «Рассчитать» says who pays (their cashback) and
- * what — the bill can be split between the people at the table.
+ * what — the bill can be split between the people at the table — and «Картой /
+ * Наличными» means paid. Paid in full, or an order sent: back to the tables.
  */
 
 const card =
@@ -47,118 +51,131 @@ export default function StaffTableDetailsPage() {
   const { staff } = useStaffSession();
   const canCancel = canCancelItems(staff?.role);
   const tableId = Number(params.tableId);
+  const validTable = Number.isFinite(tableId) && tableId > 0;
 
   const [data, setData] = useState<StaffActiveTableDetails | null>(null);
-  const [loading, setLoading] = useState(false);
+  // Some answer came (the table, or "no shift").
+  const [loaded, setLoaded] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [payOpen, setPayOpen] = useState(false);
+  // «Рассчитать»: the bill as it was when tapped — it never changes under the waiter.
+  const [payTarget, setPayTarget] = useState<PaySheetTarget | null>(null);
   const [guestsOpen, setGuestsOpen] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
   const [cancelTarget, setCancelTarget] = useState<CancelTarget | null>(null);
   // Manager: choose lines to delete or move to another table.
   const [selecting, setSelecting] = useState(false);
-  const [picked, setPicked] = useState<Record<string, number>>({});
+  const { picked, toggle, setQty, clear: clearPicked } = useLinePicks();
   const [itemsTarget, setItemsTarget] = useState<TableItemsTarget | null>(null);
 
-  // A slower, older answer never overwrites a newer one.
-  const loadSeqRef = useRef(0);
-  const appliedSeqRef = useRef(0);
+  const latest = useLatestLoad();
   // The table's code for «Стол N закрыт», and whether this screen is already
   // on its way back to the tables (one notice, never two).
   const tableCodeRef = useRef<string | null>(null);
   const leavingRef = useRef(false);
+  const backToTables = useCallback(() => {
+    leavingRef.current = true;
+    router.replace("/staff/tables");
+  }, [router]);
 
   const load = useCallback(
-    async (opts?: { silent?: boolean; fresh?: boolean }) => {
-      const silent = opts?.silent ?? false;
-      if (!silent) setLoading(true);
-
-      const seq = ++loadSeqRef.current;
+    async (opts?: { fresh?: boolean }) => {
+      const seq = latest.begin();
       const result = await getActiveTableDetails(tableId, opts?.fresh ? { fresh: true } : undefined);
-
-      if (!silent) setLoading(false);
-      if (seq < appliedSeqRef.current) return;
-      appliedSeqRef.current = seq;
+      if (!latest.accept(seq)) return result;
 
       if (!result.ok) {
         // Closed from another phone (or paid and closed): back to the tables.
         if (result.status === 404) {
-          if (leavingRef.current) return;
-          leavingRef.current = true;
+          if (leavingRef.current) return result;
           const code = tableCodeRef.current;
           push({ kind: "info", title: code ? `Стол ${code} закрыт` : "Стол закрыт" });
-          router.replace("/staff/tables");
-          return;
+          backToTables();
+          return result;
         }
         // No open shift: nothing at this table — no error (the shell says why).
         if (isNoShift(result)) {
+          setLoaded(true);
           setErr(null);
           setData(null);
-          setPayOpen(false);
-          return;
+          setPayTarget(null);
+          return result;
         }
         setErr(result.error);
-        return;
+        return result;
       }
 
+      setLoaded(true);
       setErr(null);
       tableCodeRef.current = result.data.table.table.code;
       setData(result.data.table);
-      // A bill is waiting now (the guest or another phone started it): the
-      // «Рассчитать» sheet is closed, and stays closed once that bill is gone.
-      if (result.data.table.pendingPayment) setPayOpen(false);
+      // A bill is waiting now (the guest or another phone started it):
+      // «Рассчитать» closes, and no lines stay chosen to delete or move.
+      if (result.data.table.pendingPayment) {
+        setPayTarget(null);
+        setSelecting(false);
+        clearPicked();
+      }
+      return result;
     },
-    [tableId, push, router]
+    [tableId, push, backToTables, latest, clearPicked]
   );
 
-  const { tick } = usePolling(() => load({ silent: true }), {
-    activeMs: 5000,
-    idleMs: 12000,
-    immediate: false,
-    enabled: Number.isFinite(tableId) && tableId > 0,
-  });
-
-  useEffect(() => {
-    if (!Number.isFinite(tableId) || tableId <= 0) return;
-    void load({ silent: false });
-  }, [tableId, load]);
+  usePolling(
+    async () => {
+      const result = await load();
+      // No answer: the poll backs off until the server is back.
+      if (!result.ok && isNoAnswer(result)) throw new Error(result.error);
+    },
+    { activeMs: 5000, idleMs: 12000, maxBackoffMs: 15_000, enabled: validTable }
+  );
 
   // Alerts: the shell refreshes this table with fresh data, then sounds.
-  useScreenRefresh(() => load({ silent: true, fresh: true }), Number.isFinite(tableId) && tableId > 0);
-  useEffect(() => subscribeStaffLiveSync(() => void tick()), [tick]);
+  useScreenRefresh(() => load({ fresh: true }), validTable);
 
   const confirm = async () => {
-    if (!data?.pendingPayment || busy) return;
+    const bill = data?.pendingPayment;
+    if (!data || !bill || busy) return;
 
     setBusy(true);
-    // The amount on screen goes along: a bill changed since (re-issued, new
-    // lines) is refused, never confirmed for a sum nobody saw.
-    const result = await confirmPayment(data.pendingPayment.id, data.pendingPayment.dueCzk);
+    // The bill as shown goes along — the amount, card or cash, whose account:
+    // one changed since (re-issued, new lines, another method or payer) is
+    // refused, never confirmed unseen.
+    const result = await confirmPayment(bill.id, {
+      dueCzk: bill.dueCzk,
+      method: bill.method,
+      payerSessionId: bill.sessionId,
+    });
     setBusy(false);
 
     if (!result.ok) {
       if (result.status === 409 && result.code === "BILL_CHANGED") {
         push({ kind: "error", title: "Счёт изменился — проверьте сумму" });
-        await load({ silent: true, fresh: true });
-        return;
+      } else if (isNoAnswer(result)) {
+        push({
+          kind: "error",
+          title: "Нет ответа от сервера",
+          message: "Оплата могла пройти — посмотрите стол, прежде чем подтверждать ещё раз",
+        });
+      } else {
+        push({ kind: "error", title: "Ошибка", message: result.error });
       }
-      push({ kind: "error", title: "Ошибка", message: result.error });
+      // Whatever went wrong, the screen shows the bill as it is now.
+      await load({ fresh: true });
       return;
     }
 
     emitStaffLiveSync("payment-confirmed");
 
     // The whole table is paid: it is closed — back to the tables.
-    if (result.data?.tableClosed) {
-      leavingRef.current = true;
+    if (result.data.tableClosed) {
       push({ kind: "success", title: `Стол ${data.table.code} оплачен и закрыт` });
-      router.replace("/staff/tables");
+      backToTables();
       return;
     }
 
     push({ kind: "success", title: "Оплата принята", message: "Счёт закрыт." });
-    await load({ silent: true, fresh: true });
+    await load({ fresh: true });
   };
 
   const cancel = async () => {
@@ -170,15 +187,33 @@ export default function StaffTableDetailsPage() {
 
     if (!result.ok) {
       push({ kind: "error", title: "Ошибка", message: result.error });
+      await load({ fresh: true });
       return;
     }
 
     push({ kind: "info", title: "Счёт отменён" });
     emitStaffLiveSync("payment-cancelled");
-    await load({ silent: true, fresh: true });
+    await load({ fresh: true });
   };
 
   const pending = data?.pendingPayment ?? null;
+
+  // A link with no table number in it (typed or broken): nothing to load.
+  if (!validTable) {
+    return (
+      <div className={card}>
+        <div className="flex items-center justify-between gap-3">
+          <div className="text-sm text-white/60">Стол не найден.</div>
+          <Link
+            href="/staff/tables"
+            className="shrink-0 rounded-2xl border border-white/10 bg-white/5 px-4 py-2.5 text-sm font-semibold text-white/80"
+          >
+            Назад
+          </Link>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">
@@ -190,11 +225,7 @@ export default function StaffTableDetailsPage() {
             {/* Waiters and managers see each guest with their cashback (below). */}
             {!(data?.capabilities.canSettle && data.people.length) ? (
               <div className="mt-1 text-sm text-white/55">
-                {data?.guests?.length
-                  ? data.guests.join(", ")
-                  : data?.session.user
-                  ? data.session.user.name?.trim() || "Гость с аккаунтом"
-                  : "Гость без аккаунта"}
+                {data?.guests?.length ? data.guests.join(", ") : "Гость без аккаунта"}
               </div>
             ) : null}
           </div>
@@ -245,7 +276,7 @@ export default function StaffTableDetailsPage() {
         ) : null}
       </div>
 
-      {loading && !data ? <div className="text-sm text-white/60">Загрузка…</div> : null}
+      {!loaded && !err ? <div className="text-sm text-white/60">Загрузка…</div> : null}
 
       {/* Current unpaid bill */}
       <div className={card}>
@@ -264,7 +295,7 @@ export default function StaffTableDetailsPage() {
                 type="button"
                 onClick={() => {
                   setSelecting((value) => !value);
-                  setPicked({});
+                  clearPicked();
                 }}
                 className="h-8 rounded-xl border border-white/15 bg-white/5 px-3 text-xs font-semibold text-white/80 active:bg-white/10"
               >
@@ -277,18 +308,12 @@ export default function StaffTableDetailsPage() {
         <div className="mt-3 space-y-1.5">
           {data && data.payableItems.length > 0 ? (
             data.payableItems.map((item) => {
-              const chosen = picked[item.orderItemId];
-              const toggle = () =>
-                setPicked((current) => {
-                  const next = { ...current };
-                  if (next[item.orderItemId]) delete next[item.orderItemId];
-                  else next[item.orderItemId] = item.qty;
-                  return next;
-                });
+              // Never more than the line has now (part of it may be gone meanwhile).
+              const chosen = Math.min(picked[item.orderItemId] ?? 0, item.qty);
               return (
               <div
                 key={item.orderItemId}
-                onClick={selecting ? toggle : undefined}
+                onClick={selecting ? () => toggle(item.orderItemId, item.qty) : undefined}
                 className={[
                   "flex items-start justify-between gap-3 rounded-xl px-3 py-2 text-sm text-white/85",
                   selecting ? "cursor-pointer" : "",
@@ -296,17 +321,7 @@ export default function StaffTableDetailsPage() {
                 ].join(" ")}
               >
                 <div className="flex min-w-0 items-start gap-2.5">
-                  {selecting ? (
-                    <span
-                      aria-hidden
-                      className={[
-                        "mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-md border text-[12px] font-bold",
-                        chosen ? "border-white bg-white text-black" : "border-white/30",
-                      ].join(" ")}
-                    >
-                      {chosen ? "✓" : ""}
-                    </span>
-                  ) : null}
+                  {selecting ? <PickBox on={chosen > 0} /> : null}
                   <div className="min-w-0">
                     <div className="truncate">
                       {item.name} × {item.qty}
@@ -314,32 +329,8 @@ export default function StaffTableDetailsPage() {
                     {item.comment ? (
                       <div className="mt-0.5 text-[11px] text-white/45">{item.comment}</div>
                     ) : null}
-                    {selecting && chosen && item.qty > 1 ? (
-                      <div className="mt-1.5 flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                        <button
-                          type="button"
-                          aria-label="Меньше"
-                          disabled={chosen <= 1}
-                          onClick={() => setPicked((current) => ({ ...current, [item.orderItemId]: Math.max(1, chosen - 1) }))}
-                          className="grid h-7 w-7 place-items-center rounded-lg bg-white/10 text-white disabled:opacity-30"
-                        >
-                          −
-                        </button>
-                        <span className="w-14 text-center text-xs font-semibold tabular-nums">
-                          {chosen} из {item.qty}
-                        </span>
-                        <button
-                          type="button"
-                          aria-label="Больше"
-                          disabled={chosen >= item.qty}
-                          onClick={() =>
-                            setPicked((current) => ({ ...current, [item.orderItemId]: Math.min(item.qty, chosen + 1) }))
-                          }
-                          className="grid h-7 w-7 place-items-center rounded-lg bg-white/10 text-white disabled:opacity-30"
-                        >
-                          +
-                        </button>
-                      </div>
+                    {selecting && chosen > 0 && item.qty > 1 ? (
+                      <QtyStepper value={chosen} max={item.qty} onChange={(value) => setQty(item.orderItemId, value)} />
                     ) : null}
                   </div>
                 </div>
@@ -374,12 +365,16 @@ export default function StaffTableDetailsPage() {
           )}
         </div>
 
-        {selecting && data ? (
+        {selecting && data && !pending ? (
           <div className="mt-3 grid grid-cols-2 gap-2">
             {(() => {
               const chosen = data.payableItems
                 .filter((item) => picked[item.orderItemId])
-                .map((item) => ({ orderItemId: item.orderItemId, qty: picked[item.orderItemId], name: item.name }));
+                .map((item) => ({
+                  orderItemId: item.orderItemId,
+                  qty: Math.min(picked[item.orderItemId], item.qty),
+                  name: item.name,
+                }));
               const count = chosen.reduce((sum, line) => sum + line.qty, 0);
               const open = (mode: "delete" | "move") =>
                 setItemsTarget({ mode, tableId: data.table.id, tableCode: data.table.code, lines: chosen });
@@ -464,7 +459,18 @@ export default function StaffTableDetailsPage() {
         <div className={card}>
           {!pending && data.capabilities.canSettle ? (
             // Who pays (cashback), the whole bill or only their lines, card or cash.
-            <button className={btnAccent} disabled={busy || data.billTotalCzk <= 0} onClick={() => setPayOpen(true)}>
+            <button
+              className={btnAccent}
+              disabled={busy || data.billTotalCzk <= 0}
+              onClick={() =>
+                setPayTarget({
+                  tableId: data.table.id,
+                  tableCode: data.table.code,
+                  people: data.people,
+                  items: data.payableItems,
+                })
+              }
+            >
               Рассчитать
             </button>
           ) : null}
@@ -501,21 +507,22 @@ export default function StaffTableDetailsPage() {
         onClose={() => setGuestsOpen(false)}
         onChanged={() => {
           emitStaffLiveSync("table-guests-changed");
-          void load({ silent: true, fresh: true });
+          void load({ fresh: true });
         }}
       />
 
       <PaySheet
-        target={
-          payOpen && data && !pending
-            ? { tableId: data.table.id, tableCode: data.table.code, people: data.people, items: data.payableItems }
-            : null
-        }
-        onClose={() => setPayOpen(false)}
-        onDone={async () => {
-          setPayOpen(false);
-          emitStaffLiveSync("payment-request-created");
-          await load({ silent: true, fresh: true });
+        target={payTarget}
+        onClose={() => setPayTarget(null)}
+        onPaid={async (tableClosed) => {
+          setPayTarget(null);
+          emitStaffLiveSync("payment-confirmed");
+          if (tableClosed) backToTables();
+          else await load({ fresh: true });
+        }}
+        onStale={async () => {
+          setPayTarget(null);
+          await load({ fresh: true });
         }}
       />
 
@@ -525,9 +532,9 @@ export default function StaffTableDetailsPage() {
         onDone={async () => {
           setItemsTarget(null);
           setSelecting(false);
-          setPicked({});
+          clearPicked();
           emitStaffLiveSync("table-items-changed");
-          await load({ silent: true, fresh: true });
+          await load({ fresh: true });
         }}
       />
 
@@ -536,9 +543,8 @@ export default function StaffTableDetailsPage() {
         onClose={() => setCloseTarget(null)}
         onDone={() => {
           setCloseTarget(null);
-          leavingRef.current = true;
           emitStaffLiveSync("table-closed");
-          router.replace("/staff/tables");
+          backToTables();
         }}
       />
 
@@ -548,7 +554,7 @@ export default function StaffTableDetailsPage() {
         onDone={async () => {
           setCancelTarget(null);
           emitStaffLiveSync("order-item-cancelled");
-          await load({ silent: true, fresh: true });
+          await load({ fresh: true });
         }}
       />
 
@@ -559,10 +565,10 @@ export default function StaffTableDetailsPage() {
           tableCode={data.table.code}
           sessionId={data.session.id}
           onClose={() => setComposerOpen(false)}
-          onSaved={async () => {
+          onSaved={() => {
             setComposerOpen(false);
             emitStaffLiveSync("order-created");
-            await load({ silent: true, fresh: true });
+            backToTables();
           }}
         />
       ) : null}

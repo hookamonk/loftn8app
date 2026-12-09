@@ -317,7 +317,7 @@ export function StaffShell({ children }: { children: React.ReactNode }) {
     },
     [onServerAlert, refreshNow]
   );
-  useStaffPushEvents(onPush, { inAppAlert: false });
+  useStaffPushEvents(onPush);
 
   // Realtime SSE channel — the reliable in-app signal while the dashboard is
   // open, independent of (flaky) web-push. The server already sends each alert
@@ -330,11 +330,11 @@ export function StaffShell({ children }: { children: React.ReactNode }) {
     { enabled: !isAdmin }
   );
 
+  // First load, and again when another account signs in on this device.
   useEffect(() => {
     if (!shouldPollSummary) return;
-    void loadSummary();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [shouldPollSummary, staff?.role]);
+    void loadSummary().catch(() => {});
+  }, [shouldPollSummary, staff?.role, loadSummary]);
 
   useEffect(() => {
     if (!shouldPollSummary) return;
@@ -355,6 +355,8 @@ export function StaffShell({ children }: { children: React.ReactNode }) {
         { href: "/staff/orders", label: "Заказы", badge: summary?.newOrders ?? 0 },
         { href: "/staff/calls", label: "Вызовы", badge: summary?.newCalls ?? 0 },
         { href: "/staff/tables", label: "Столы", badge: summary?.pendingPayments ?? 0 },
+        // Control: every order and every paid bill of the shift.
+        ...(staff?.role === "WAITER" || isManager ? [{ href: "/staff/history", label: "История" }] : []),
       ];
 
   return (

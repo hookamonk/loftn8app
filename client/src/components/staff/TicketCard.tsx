@@ -1,7 +1,8 @@
 "use client";
 
 import type { StationTicket } from "@/lib/staffApi";
-import { STATION_LABEL } from "@/lib/staffRoles";
+import { STATION_LABEL, isBeingMade, waitsForAccept } from "@/lib/staffRoles";
+import { clock } from "@/lib/shiftReportFormat";
 
 /**
  * One station ticket: table, what to make, how long it has been waiting and
@@ -9,7 +10,7 @@ import { STATION_LABEL } from "@/lib/staffRoles";
  * waiter / hookah / manager phones.
  */
 
-export type TicketCardAction = {
+type TicketCardAction = {
   label: string;
   tone: "primary" | "accent";
   busy?: boolean;
@@ -21,8 +22,7 @@ type Line = StationTicket["items"][number];
 const STATUS_CHIP: Record<StationTicket["status"], { label: string; className: string }> = {
   NEW: { label: "Не принят", className: "bg-red-500/20 text-red-100" },
   ACCEPTED: { label: "Готовится", className: "bg-white/10 text-white/75" },
-  READY: { label: "Готово", className: "bg-emerald-500/20 text-emerald-200" },
-  SERVED: { label: "Выдано", className: "bg-white/8 text-white/50" },
+  SERVED: { label: "Готово", className: "bg-emerald-500/20 text-emerald-200" },
   CANCELLED: { label: "Отменён", className: "bg-white/8 text-white/50" },
 };
 
@@ -31,17 +31,16 @@ function minutesSince(iso: string | null, now: number) {
   return Math.max(0, Math.floor((now - new Date(iso).getTime()) / 60000));
 }
 
-function clock(iso: string | null) {
-  if (!iso) return "";
-  return new Date(iso).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+/** The kitchen reads dish names in Czech (falls back to the menu name). */
+export function dishName(line: { name: string; nameCs?: string | null }, czech: boolean) {
+  return (czech && line.nameCs) || line.name;
 }
 
 /** Waiting time shown on the card, counted from the moment that matters now. */
 function waitLabel(ticket: StationTicket, now: number) {
   if (ticket.status === "SERVED") return clock(ticket.servedAt);
   if (ticket.status === "CANCELLED") return clock(ticket.cancelledAt);
-  const from = ticket.status === "READY" ? ticket.readyAt : ticket.createdAt;
-  const mins = minutesSince(from, now);
+  const mins = minutesSince(ticket.createdAt, now);
   return mins < 1 ? "сейчас" : `${mins} мин`;
 }
 
@@ -49,7 +48,7 @@ function waitLabel(ticket: StationTicket, now: number) {
  * Busy hours: the station said when it will be ready. Shown only while the
  * order is being made and only if a time was set — a normal day shows nothing.
  */
-export function etaInfo(ticket: StationTicket, now: number) {
+function etaInfo(ticket: StationTicket, now: number) {
   if (!ticket.etaAt || (ticket.status !== "NEW" && ticket.status !== "ACCEPTED")) return null;
   const at = new Date(ticket.etaAt).getTime();
   const left = at - now;
@@ -61,12 +60,12 @@ export function etaInfo(ticket: StationTicket, now: number) {
 }
 
 function borderFor(ticket: StationTicket, now: number) {
-  if (ticket.status === "NEW") return "border-red-500/60";
-  if (ticket.status === "READY") return "border-emerald-400/50";
+  if (waitsForAccept(ticket)) return "border-red-500/60";
+  if (ticket.status === "SERVED") return "border-emerald-400/50";
   // With a promised time the card turns red only once that time has passed.
   const eta = etaInfo(ticket, now);
   if (eta) return eta.late ? "border-red-500/40" : "border-amber-400/40";
-  if (ticket.status === "ACCEPTED") {
+  if (isBeingMade(ticket)) {
     const mins = minutesSince(ticket.createdAt, now);
     if (mins >= 20) return "border-red-500/40";
     if (mins >= 10) return "border-amber-400/40";
@@ -86,7 +85,7 @@ export function TicketCard({
   czechNames = false,
   onItemReady,
   itemBusyId = null,
-  deliverOnly = false,
+  readySince = null,
 }: {
   ticket: StationTicket;
   now: number;
@@ -104,15 +103,18 @@ export function TicketCard({
   /** «По готовности»: «Готово» on each dish still cooking. */
   onItemReady?: (line: Line) => void;
   itemBusyId?: string | null;
-  /** «К выдаче» of a «по готовности» ticket: only the dishes ready to carry out. */
-  deliverOnly?: boolean;
+  /** «Готово · несите» of a «по готовности» ticket: only the dishes ready since then. */
+  readySince?: string | null;
 }) {
-  const dish = (line: { name: string; nameCs?: string | null }) => (czechNames && line.nameCs) || line.name;
+  const dish = (line: { name: string; nameCs?: string | null }) => dishName(line, czechNames);
   const byReadiness = !!ticket.byReadiness;
   // Dishes, not lines: a sushi set with the sushi picked for it is one dish.
   const dishes = ticket.items.filter((line) => !line.parentItemId);
   const readyCount = dishes.filter((line) => line.readyAt).length;
-  const lines = deliverOnly ? ticket.items.filter((line) => line.readyAt && !line.servedAt) : ticket.items;
+  const since = byReadiness && readySince ? new Date(readySince).getTime() : null;
+  const readyOnly = since !== null;
+  const lines =
+    since !== null ? ticket.items.filter((line) => line.readyAt && new Date(line.readyAt).getTime() >= since) : ticket.items;
   // A set's picks ride under it as «+» lines; a pick whose set isn't shown stands alone.
   const shownIds = new Set(lines.map((line) => line.id));
   const picksOf = new Map<string, Line[]>();
@@ -126,12 +128,14 @@ export function TicketCard({
     !!onItemReady && byReadiness && (ticket.status === "NEW" || ticket.status === "ACCEPTED");
   const lg = size === "lg";
   const cancelled = ticket.status === "CANCELLED";
-  const chip = STATUS_CHIP[ticket.status];
+  // A new bar / hookah ticket is already being made (no «Принять» there).
+  const chip = isBeingMade(ticket) ? STATUS_CHIP.ACCEPTED : STATUS_CHIP[ticket.status];
   const eta = etaInfo(ticket, now);
   const canSetEta = !!onEta && (ticket.status === "NEW" || ticket.status === "ACCEPTED");
 
   return (
     <div
+      data-ticket={ticket.id}
       className={[
         "flex flex-col rounded-3xl border bg-white/[0.05] p-3.5",
         borderFor(ticket, now),
@@ -155,7 +159,7 @@ export function TicketCard({
             <span
               className={`rounded-full bg-violet-500/25 px-2 py-0.5 font-semibold text-violet-100 ${lg ? "text-xs" : "text-[11px]"}`}
             >
-              {deliverOnly ? `Готово ${readyCount} из ${dishes.length}` : "По готовности"}
+              {readyOnly ? `Готово ${readyCount} из ${dishes.length}` : "По готовности"}
             </span>
           ) : null}
           {showStatus || cancelled ? (
@@ -166,7 +170,7 @@ export function TicketCard({
           className={[
             "shrink-0 rounded-full px-2 py-0.5 font-semibold tabular-nums",
             lg ? "text-sm" : "text-[11px]",
-            ticket.status === "NEW" ? "animate-pulse bg-red-500/25 text-red-100" : "bg-white/10 text-white/65",
+            waitsForAccept(ticket) ? "animate-pulse bg-red-500/25 text-red-100" : "bg-white/10 text-white/65",
           ].join(" ")}
         >
           {waitLabel(ticket, now)}
@@ -202,7 +206,7 @@ export function TicketCard({
         {heads.map((line) => (
           <div key={line.id}>
             <div className="flex items-start justify-between gap-2">
-              <div className={`min-w-0 ${cancelled ? "line-through" : ""} ${byReadiness && line.readyAt && !deliverOnly ? "opacity-55" : ""}`}>
+              <div className={`min-w-0 ${cancelled ? "line-through" : ""} ${byReadiness && line.readyAt && !readyOnly ? "opacity-55" : ""}`}>
                 <div className="text-white">
                   {line.parentItemId ? "+ " : ""}
                   <span className="font-bold tabular-nums">{line.qty} ×</span> {dish(line)}
@@ -213,10 +217,8 @@ export function TicketCard({
                 ) : null}
               </div>
               {/* «По готовности»: each dish says where it is, or the kitchen marks it ready. */}
-              {byReadiness && !cancelled && !deliverOnly ? (
-                line.servedAt ? (
-                  <span className={`shrink-0 font-semibold text-white/45 ${lg ? "text-sm" : "text-[11px]"}`}>✓ вынесено</span>
-                ) : line.readyAt ? (
+              {byReadiness && !cancelled && !readyOnly ? (
+                line.readyAt ? (
                   <span className={`shrink-0 font-semibold text-emerald-300 ${lg ? "text-sm" : "text-[11px]"}`}>
                     ✓ готово {clock(line.readyAt)}
                   </span>
@@ -255,7 +257,7 @@ export function TicketCard({
                   "pl-4 font-semibold text-emerald-200",
                   lg ? "text-base" : "text-[13px]",
                   cancelled ? "line-through" : "",
-                  byReadiness && line.readyAt && !deliverOnly ? "opacity-55" : "",
+                  byReadiness && line.readyAt && !readyOnly ? "opacity-55" : "",
                 ].join(" ")}
               >
                 + <span className="tabular-nums">{pick.qty} ×</span> {dish(pick)}
@@ -268,7 +270,7 @@ export function TicketCard({
           </div>
         ))}
 
-        {(deliverOnly ? [] : ticket.cancellations).map((line) => (
+        {(readyOnly ? [] : ticket.cancellations).map((line) => (
           <div key={line.id} className="text-red-200/80">
             <span className="line-through">
               {line.qty} × {dish(line)}

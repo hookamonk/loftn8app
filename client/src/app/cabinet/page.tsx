@@ -12,7 +12,7 @@ export default function CabinetPage() {
   const { isCz } = useI18n();
 
   return (
-    <main className="mx-auto max-w-md px-4 pb-10 pt-4">
+    <main className="mx-auto max-w-md px-4 pb-10 pt-[calc(env(safe-area-inset-top)_+_1rem)]">
       <div className="pr-24">
         <h1 className="text-xl font-semibold text-white">
           {isCz ? "Osobní účet" : "Personal account"}

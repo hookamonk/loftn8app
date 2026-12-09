@@ -6,23 +6,17 @@ import { api, ApiError } from "@/lib/api";
 import { usePolling } from "@/lib/usePolling";
 import { useGuestEvents } from "@/lib/useGuestEvents";
 import { useSession } from "@/providers/session";
-import { useToast, type ToastKind } from "@/providers/toast";
+import { useToast } from "@/providers/toast";
 import { useI18n } from "@/providers/i18n";
 import { useGuestNotifications } from "@/lib/guestNotifications";
 
-type FeedTone = ToastKind;
+// Only what the guest screens read from /guest/feed.
 
 export type GuestFeedOrder = {
   id: string;
   status: "NEW" | "ACCEPTED" | "IN_PROGRESS" | "DELIVERED" | "CANCELLED";
-  comment: string | null;
-  createdAt: string;
-  updatedAt: string;
   totalCzk: number;
-  step: number;
-  statusTitle: string;
-  statusDescription: string;
-  statusTone: FeedTone;
+  /** The lines still to pay (paid and free lines are left out by the server). */
   items: Array<{
     id: string;
     qty: number;
@@ -33,89 +27,46 @@ export type GuestFeedOrder = {
   }>;
 };
 
+/** This visit's own calls, the handled ones (DONE) included. */
 export type GuestFeedCall = {
   id: string;
   type: "WAITER" | "HOOKAH" | "BILL" | "HELP";
-  typeLabel: string;
   status: "NEW" | "ACKED" | "DONE";
   message: string | null;
-  createdAt: string;
   updatedAt: string;
-  statusTitle: string;
-  statusDescription: string;
-  statusTone: FeedTone;
 };
 
 export type GuestFeedPayment = {
   id: string;
-  sessionId: string | null;
   isMine: boolean;
   method: "CARD" | "CASH";
-  methodLabel: string;
   useLoyalty: boolean;
   status: "PENDING" | "CONFIRMED" | "CANCELLED";
-  createdAt: string;
-  confirmedAt: string | null;
   billTotalCzk: number | null;
-  amountCzk: number | null;
   loyaltyAppliedCzk: number;
   tipCzk: number;
   items: Array<{
     orderItemId: string;
-    menuItemId: number;
     name: string;
-    qty: number;
-    unitPriceCzk: number;
-    totalCzk: number;
-    comment?: string;
     /** Czech dish name, when the bill snapshot has it. */
     nameCs?: string | null;
-  }>;
-  statusTitle: string;
-  statusDescription: string;
-  statusTone: FeedTone;
-};
-
-export type GuestFeedOrderRequest = {
-  id: string;
-  status: "NEW" | "ACKED" | "DONE";
-  createdAt: string;
-  updatedAt: string;
-  statusTitle: string;
-  statusDescription: string;
-  statusTone: FeedTone;
-};
-
-export type GuestFeedHistory = {
-  id: string;
-  method: "CARD" | "CASH";
-  methodLabel: string;
-  amountCzk: number;
-  tipCzk: number;
-  closedAt: string;
-  orderCount: number;
-  itemCount: number;
-  items: Array<{
-    key: string;
-    name: string;
     qty: number;
     totalCzk: number;
-    comment?: string;
   }>;
+};
+
+/** The table's open «waiter, please» request (the server sends only NEW / ACKED ones). */
+export type GuestFeedOrderRequest = {
+  id: string;
+  status: "NEW" | "ACKED";
 };
 
 export type GuestFeed = {
   currentSessionId: string;
-  table: { id: number; code: string; label: string | null };
-  totals: {
-    orderedTotalCzk: number;
-    confirmedPaidCzk: number;
-    dueCzk: number;
-  };
+  totals: { dueCzk: number };
   loyalty: {
     availableCzk: number;
     pendingCzk: number;
-    nextAvailableAt: string | null;
     cashbackPercent: number;
   };
   closure: {
@@ -123,14 +74,12 @@ export type GuestFeed = {
   };
   orderRequest: GuestFeedOrderRequest | null;
   orders: GuestFeedOrder[];
-  history: GuestFeedHistory[];
   calls: GuestFeedCall[];
   payments: GuestFeedPayment[];
 };
 
 type GuestFeedState = {
   feed: GuestFeed | null;
-  loading: boolean;
   refresh: () => Promise<void>;
 };
 
@@ -166,7 +115,6 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
   const { push } = useToast();
   const { isCz } = useI18n();
   const [feed, setFeed] = useState<GuestFeed | null>(null);
-  const [loading, setLoading] = useState(false);
   const inFlightRef = useRef<Promise<void> | null>(null);
   // Asked to refresh while a refresh runs: one more right after it, so the
   // screen never stays on data read before the change.
@@ -182,51 +130,35 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     enabledRef.current = enabled;
   }, [enabled]);
+  const hasActiveOrderRequest = Boolean(feed?.orderRequest);
   const waitingForStaffOrder =
-    enabled &&
-    pathname === "/cart" &&
-    Boolean(feed?.orderRequest && (feed.orderRequest.status === "NEW" || feed.orderRequest.status === "ACKED")) &&
-    (feed?.orders?.length ?? 0) === 0;
+    enabled && pathname === "/cart" && hasActiveOrderRequest && (feed?.orders?.length ?? 0) === 0;
   const hasActiveOrders = Boolean(
     feed?.orders?.some((order) => order.status === "NEW" || order.status === "ACCEPTED" || order.status === "IN_PROGRESS")
   );
   const hasActiveCalls = Boolean(feed?.calls?.some((call) => call.status === "NEW" || call.status === "ACKED"));
   const hasPendingPayments = Boolean(feed?.payments?.some((payment) => payment.status === "PENDING"));
-  const hasActiveOrderRequest = Boolean(
-    feed?.orderRequest && (feed.orderRequest.status === "NEW" || feed.orderRequest.status === "ACKED")
-  );
   const liveActivity = enabled && (hasActiveOrderRequest || hasActiveOrders || hasActiveCalls || hasPendingPayments);
 
-  /** One read of the feed. false: stop (the visit ended, or it failed). */
+  /**
+   * One read of the feed. false: stop (the visit ended, or no answer). No
+   * answer keeps what is on the screen; the next poll / ping tries again.
+   */
   const fetchFeed = useCallback(
-    async (silent: boolean): Promise<boolean> => {
+    async (): Promise<boolean> => {
       try {
-        const next = await api<{
-          ok: true;
-          currentSessionId: string;
-          table: GuestFeed["table"];
-          totals: GuestFeed["totals"];
-          loyalty: GuestFeed["loyalty"];
-          closure?: GuestFeed["closure"];
-          orderRequest: GuestFeed["orderRequest"];
-          orders: GuestFeed["orders"];
-          history: GuestFeed["history"];
-          calls: GuestFeed["calls"];
-          payments: GuestFeed["payments"];
-        }>("/guest/feed");
+        const next = await api<Omit<GuestFeed, "closure"> & { closure?: GuestFeed["closure"] }>("/guest/feed");
 
         // The guest left the table screens while it loaded: nothing to show.
         if (!enabledRef.current) return false;
 
         const nextFeed: GuestFeed = {
           currentSessionId: next.currentSessionId,
-          table: next.table,
           totals: next.totals,
           loyalty: next.loyalty,
           closure: next.closure ?? { billFullyPaid: false },
           orderRequest: next.orderRequest,
           orders: next.orders,
-          history: next.history,
           calls: next.calls,
           payments: next.payments,
         };
@@ -244,8 +176,6 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
           );
           setFeed(null);
           clearSession({ redirect: true, visitEnded: paid ? "paid" : "ended" });
-        } else if (!silent) {
-          setFeed(null);
         }
         return false;
       }
@@ -254,7 +184,7 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
   );
 
   const refresh = useCallback(
-    async (opts?: { silent?: boolean }) => {
+    async () => {
       if (!enabledRef.current) {
         setFeed(null);
         return;
@@ -268,20 +198,16 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      const silent = opts?.silent ?? false;
-
       const run = (async () => {
-        if (!silent) setLoading(true);
         try {
           let again = true;
           while (again) {
             dirtyRef.current = false;
-            const ok = await fetchFeed(silent);
+            const ok = await fetchFeed();
             again = ok && dirtyRef.current && enabledRef.current;
           }
         } finally {
           dirtyRef.current = false;
-          if (!silent) setLoading(false);
           inFlightRef.current = null;
         }
       })();
@@ -294,7 +220,7 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
 
   // SSE drives instant refreshes; polling is just a fallback for dropped
   // connections, so the intervals can be relaxed.
-  const { tick } = usePolling(() => refresh({ silent: true }), {
+  const { tick } = usePolling(refresh, {
     enabled,
     activeMs: liveActivity ? 5000 : 15000,
     idleMs: liveActivity ? 12000 : 30000,
@@ -304,7 +230,7 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
   // Instant updates: refresh the feed the moment the server pings this table.
   useGuestEvents(
     () => {
-      void refresh({ silent: true });
+      void refresh();
     },
     { enabled }
   );
@@ -319,7 +245,7 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
     const onMessage = (event: MessageEvent) => {
       const data = event.data as { type?: unknown } | null;
       if (!data || data.type !== "GUEST_PUSH") return;
-      void refresh({ silent: true });
+      void refresh();
     };
 
     navigator.serviceWorker.addEventListener("message", onMessage);
@@ -339,7 +265,7 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
     }
 
     void refresh();
-  }, [enabled]);
+  }, [enabled, refresh]);
 
   // In-app notices the moment staff act: waiter on the way, order ready,
   // payment confirmed… Shown a bit longer than a regular toast.
@@ -347,7 +273,7 @@ export function GuestFeedProvider({ children }: { children: React.ReactNode }) {
     push({ kind: notice.kind, title: notice.title, message: notice.message }, 5000);
   });
 
-  const value = useMemo(() => ({ feed, loading, refresh }), [feed, loading, refresh]);
+  const value = useMemo(() => ({ feed, refresh }), [feed, refresh]);
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
 

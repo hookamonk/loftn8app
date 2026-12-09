@@ -1,22 +1,28 @@
 "use client";
 
 import { useState } from "react";
-import { requestTablePayment, type StaffActiveTableDetails, type TablePerson } from "@/lib/staffApi";
+import { isNoAnswer, settleTable, type PaymentMethod, type StaffActiveTableDetails, type TablePerson } from "@/lib/staffApi";
 import { useToast } from "@/providers/toast";
 import { StaffSheet } from "@/components/staff/StaffSheet";
 import { cashbackFor } from "@/lib/cashback";
+import { PickBox, QtyStepper, useLinePicks } from "@/components/staff/LinePicks";
 
 /**
  * «Рассчитать»: who pays (their account gets 10% cashback), what they pay —
- * the whole bill or only their lines — and how. A table of several people is
- * settled one after another: each bill takes only what it covers, the rest
- * stays on the table for the next one. A guest with cashback on their account
- * can have it taken off with one tap («Списать»); if nobody asks, it simply
- * stays on their account.
+ * the whole bill or only their lines — and how. «Картой / Наличными · сумма»
+ * means the money is in: the bill is confirmed at once and, once nothing is
+ * left to pay, the table closes. A table of several people is settled one
+ * after another: each bill takes only what it covers, the rest stays on the
+ * table for the next one. A payer with cashback has «Списать»: ticked, the
+ * sum and both buttons already have it taken off; left alone, it stays on
+ * their account. The sheet keeps the bill as it was when «Рассчитать» was
+ * tapped: a line added meanwhile is never charged unseen — the server refuses
+ * (BILL_CHANGED) and the table is read again.
  */
 
 const NONE = "none";
 
+/** The table's bill when «Рассчитать» was tapped. */
 export type PaySheetTarget = {
   tableId: number;
   tableCode: string;
@@ -24,26 +30,26 @@ export type PaySheetTarget = {
   items: StaffActiveTableDetails["payableItems"];
 };
 
-export function PaySheet({
-  target,
-  onClose,
-  onDone,
-}: {
-  target: PaySheetTarget | null;
+type SheetProps = {
   onClose: () => void;
-  onDone: () => void;
-}) {
+  /** Paid; `tableClosed`: nothing is left to pay, the table is free again. */
+  onPaid: (tableClosed: boolean) => void;
+  /** Refused (the bill changed, the guest is paying from their phone): read the table again. */
+  onStale: () => void;
+};
+
+export function PaySheet({ target, ...props }: SheetProps & { target: PaySheetTarget | null }) {
   if (!target) return null;
-  return <Sheet key={target.tableId} target={target} onClose={onClose} onDone={onDone} />;
+  return <Sheet key={target.tableId} target={target} {...props} />;
 }
 
-function Sheet({ target, onClose, onDone }: { target: PaySheetTarget; onClose: () => void; onDone: () => void }) {
+function Sheet({ target, onClose, onPaid, onStale }: SheetProps & { target: PaySheetTarget }) {
   const { push } = useToast();
   // The guest signed in at the table pays by default; one tap changes it.
   const [payer, setPayer] = useState<string>(target.people[0]?.sessionId ?? NONE);
   const [useCashback, setUseCashback] = useState(false);
   const [part, setPart] = useState(false);
-  const [picked, setPicked] = useState<Record<string, number>>({});
+  const { picked, toggle, setQty } = useLinePicks();
   const [busy, setBusy] = useState(false);
 
   const whole = target.items.reduce((sum, item) => sum + item.totalCzk, 0);
@@ -54,8 +60,8 @@ function Sheet({ target, onClose, onDone }: { target: PaySheetTarget; onClose: (
   const total = part ? partTotal : whole;
   const person = target.people.find((p) => p.sessionId === payer) ?? null;
   const balance = person?.cashbackCzk ?? 0;
-  // What comes off now; the server takes exactly this at confirmation.
-  const applied = useCashback && person ? Math.min(balance, total) : 0;
+  // What comes off; the server takes exactly this at confirmation.
+  const applied = person && useCashback ? Math.min(balance, total) : 0;
   const due = total - applied;
 
   const choosePayer = (sessionId: string) => {
@@ -64,33 +70,39 @@ function Sheet({ target, onClose, onDone }: { target: PaySheetTarget; onClose: (
     setUseCashback(false);
   };
 
-  const submit = async (method: "CARD" | "CASH") => {
+  const pay = async (method: PaymentMethod) => {
     if (busy || total <= 0) return;
     setBusy(true);
-    const r = await requestTablePayment(target.tableId, method, {
+    const r = await settleTable(target.tableId, method, {
       payerSessionId: payer,
       useCashback: applied > 0,
       items: part ? chosen.map((line) => ({ orderItemId: line.item.orderItemId, qty: line.qty })) : undefined,
+      expectedTotalCzk: total,
+      expectedDueCzk: due,
     });
     setBusy(false);
-    if (!r.ok) return push({ kind: "error", title: "Счёт не выставлен", message: r.error });
+    if (!r.ok) {
+      push(
+        isNoAnswer(r)
+          ? { kind: "error", title: "Нет ответа от сервера", message: "Оплата могла пройти — посмотрите стол, прежде чем брать деньги ещё раз" }
+          : { kind: "error", title: "Не оплачено", message: r.error }
+      );
+      onStale();
+      return;
+    }
     push({
       kind: "success",
-      title: `Счёт ${due} Kč выставлен`,
-      message: `${method === "CARD" ? "Картой — несите терминал" : "Наличными"}${
-        applied > 0 ? ` · списано ${applied} Kč кэшбэка` : ""
-      }${person ? ` · кэшбэк: ${person.name}` : ""}`,
+      title: r.data.tableClosed ? `Стол ${target.tableCode} оплачен и закрыт` : `Оплачено ${due} Kč`,
+      message: [
+        `${due} Kč ${method === "CARD" ? "картой" : "наличными"}`,
+        r.data.loyaltyAppliedCzk > 0 ? `списано ${r.data.loyaltyAppliedCzk} Kč кэшбэка` : null,
+        person && due > 0 ? `начислится ${person.name}: ${cashbackFor(due)} Kč` : null,
+      ]
+        .filter(Boolean)
+        .join(" · "),
     });
-    onDone();
+    onPaid(r.data.tableClosed);
   };
-
-  const toggle = (orderItemId: string, qty: number) =>
-    setPicked((current) => {
-      const next = { ...current };
-      if (next[orderItemId]) delete next[orderItemId];
-      else next[orderItemId] = qty;
-      return next;
-    });
 
   const option = (active: boolean) =>
     [
@@ -186,43 +198,13 @@ function Sheet({ target, onClose, onDone }: { target: PaySheetTarget; onClose: (
                 ].join(" ")}
               >
                 <div className="flex min-w-0 items-start gap-2.5">
-                  <span
-                    aria-hidden
-                    className={[
-                      "mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-md border text-[12px] font-bold",
-                      qty ? "border-white bg-white text-black" : "border-white/30",
-                    ].join(" ")}
-                  >
-                    {qty ? "✓" : ""}
-                  </span>
+                  <PickBox on={!!qty} />
                   <div className="min-w-0">
                     <div className="truncate">
                       {item.name} × {item.qty}
                     </div>
                     {qty && item.qty > 1 ? (
-                      <div className="mt-1.5 flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                        <button
-                          type="button"
-                          aria-label="Меньше"
-                          disabled={qty <= 1}
-                          onClick={() => setPicked((c) => ({ ...c, [item.orderItemId]: Math.max(1, qty - 1) }))}
-                          className="grid h-7 w-7 place-items-center rounded-lg bg-white/10 text-white disabled:opacity-30"
-                        >
-                          −
-                        </button>
-                        <span className="w-14 text-center text-xs font-semibold tabular-nums">
-                          {qty} из {item.qty}
-                        </span>
-                        <button
-                          type="button"
-                          aria-label="Больше"
-                          disabled={qty >= item.qty}
-                          onClick={() => setPicked((c) => ({ ...c, [item.orderItemId]: Math.min(item.qty, qty + 1) }))}
-                          className="grid h-7 w-7 place-items-center rounded-lg bg-white/10 text-white disabled:opacity-30"
-                        >
-                          +
-                        </button>
-                      </div>
+                      <QtyStepper value={qty} max={item.qty} onChange={(value) => setQty(item.orderItemId, value)} />
                     ) : null}
                   </div>
                 </div>
@@ -237,9 +219,9 @@ function Sheet({ target, onClose, onDone }: { target: PaySheetTarget; onClose: (
         <span className="text-[11px] uppercase tracking-[0.14em] text-white/50">К оплате</span>
         <span className="text-2xl font-bold tabular-nums text-white">{due} Kč</span>
       </div>
-      {applied > 0 ? (
+      {person && applied > 0 ? (
         <div className="mt-1 text-right text-xs text-white/55">
-          счёт {total} Kč − кэшбэк {applied} Kč
+          {person.name} · с учётом кэшбэка {applied} Kč
         </div>
       ) : null}
       {person && due > 0 ? (
@@ -249,22 +231,22 @@ function Sheet({ target, onClose, onDone }: { target: PaySheetTarget; onClose: (
       ) : null}
 
       <div className="mt-3 grid grid-cols-2 gap-2">
-        <button
-          type="button"
-          disabled={busy || total <= 0}
-          onClick={() => void submit("CARD")}
-          className="h-11 rounded-xl bg-white text-sm font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
-        >
-          Картой
-        </button>
-        <button
-          type="button"
-          disabled={busy || total <= 0}
-          onClick={() => void submit("CASH")}
-          className="h-11 rounded-xl bg-white text-sm font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
-        >
-          Наличными
-        </button>
+        {(["CARD", "CASH"] as const).map((method) => {
+          const label = method === "CARD" ? "Картой" : "Наличными";
+          return (
+            <button
+              key={method}
+              type="button"
+              aria-label={`${label} · ${due} Kč`}
+              disabled={busy || total <= 0}
+              onClick={() => void pay(method)}
+              className="flex h-12 flex-col items-center justify-center rounded-xl bg-white text-black transition active:scale-[0.99] disabled:opacity-40"
+            >
+              <span className="text-sm font-semibold leading-4">{label}</span>
+              <span className="text-[12px] font-medium leading-4 tabular-nums text-black/60">{due} Kč</span>
+            </button>
+          );
+        })}
       </div>
       <button
         type="button"

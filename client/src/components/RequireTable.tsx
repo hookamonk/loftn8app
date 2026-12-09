@@ -7,13 +7,13 @@ import { useI18n } from "@/providers/i18n";
 export function RequireTable({ children }: { children: React.ReactNode }) {
   const { isCz } = useI18n();
 
-  const { tableCode, sessionReady, sessionError } = useSession();
+  const { tableCode, sessionReady, sessionError, restoreFailed, restoring, restoreSession } = useSession();
 
   if (sessionReady) {
     return <>{children}</>;
   }
 
-  // Нет стола/сессии — показываем подсказку отсканировать QR (вход только по QR).
+  // No table / no visit: the app opens only from the table's QR code.
   if (!tableCode && sessionError) {
     return (
       <div className="mx-auto max-w-md p-4">
@@ -31,7 +31,7 @@ export function RequireTable({ children }: { children: React.ReactNode }) {
     );
   }
 
-  // во время обычного перехода между вкладками ничего не мигает
+  // Restoring the visit (a plain tab switch never gets here: nothing flashes).
   return (
     <div className="mx-auto max-w-md px-4 pb-28 pt-5">
       <div className="flex min-h-[40vh] items-start justify-center pt-10">
@@ -45,8 +45,23 @@ export function RequireTable({ children }: { children: React.ReactNode }) {
           <div className="mt-1 text-xs text-white/50">
             {isCz ? "Obnovujeme relaci vašeho stolu…" : "Restoring your table session…"}
           </div>
+          {restoreFailed ? (
+            // No answer from the server: the visit is retried on its own; the guest may hurry it.
+            <div className="mt-4 text-center text-xs text-white/60">
+              {isCz ? "Nepodařilo se spojit se serverem." : "Couldn't reach the server."}{" "}
+              <button
+                type="button"
+                // Already trying again (on its own or after a tap): wait for it.
+                disabled={restoring}
+                onClick={() => void restoreSession()}
+                className="font-semibold text-white underline underline-offset-4 disabled:no-underline disabled:opacity-60"
+              >
+                {restoring ? (isCz ? "Načítání…" : "Loading…") : isCz ? "Zkusit znovu" : "Try again"}
+              </button>
+            </div>
+          ) : null}
         </div>
       </div>
     </div>
   );
-} 
+}

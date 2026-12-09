@@ -4,11 +4,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   callWaiterFromStation,
+  isNoAnswer,
+  isNoShift,
   joinShift,
   listCalls,
   listTickets,
   markTicketItemReady,
   moveTicket,
+  notifyStaffUnauthorized,
   staffLogout,
   updateCallStatus,
   type StaffCall,
@@ -27,24 +30,27 @@ import {
   setStationAlertProfile,
   type StaffAlertKind,
 } from "@/lib/staffAlerts";
-import { unsubscribePushOnLogout } from "@/lib/staffPush";
+import { closeSeenTicketNotifications, unsubscribePushOnLogout } from "@/lib/staffPush";
 import { HEARD_TTL_MS, REMINDER_MERGE_MS, useArmedSound, useQueuedSounds, type QueuedSound } from "@/lib/useAlertSounds";
 import { shortVenueName } from "@/lib/venue";
-import { stationScreenTitle, stationSectionsOfRole } from "@/lib/staffRoles";
+import { isBeingMade, stationScreenTitle, stationSectionsOfRole, waitsForAccept } from "@/lib/staffRoles";
 import type { MenuSection } from "@/types";
 import { TicketCard } from "@/components/staff/TicketCard";
 import { EtaSheet, type EtaTarget } from "@/components/staff/EtaSheet";
 import { NotificationSetup } from "@/components/staff/NotificationSetup";
+import { TicketHistorySheet } from "@/components/staff/TicketHistorySheet";
 
 /**
  * Station tablet: kitchen, bar or hookah zone. Only this station's tickets,
  * oldest first, one big button each:
  *
- *   new ticket  →  «Принять»  (stops the reminder chime)
- *   accepted    →  «Готово»   (the waiter / hookah master is notified)
+ *   kitchen      new → «Принять» (stops the reminder chime) → «Готово»
+ *   bar, hookahs new → «Готово» at once (someone always stands there)
  *
- * A ticket nobody accepted re-alerts every couple of minutes until someone
- * does. The screen is kept awake and asks for one tap if sound is blocked.
+ * «Готово» alerts the waiter (a hookah is carried out by whoever made it). A
+ * kitchen ticket nobody accepted re-alerts every couple of minutes until
+ * someone does. The screen is kept awake and asks for one tap if sound is
+ * blocked. «История» next to «Позвать официанта»: everything of the shift.
  *
  * The bar tablet also takes the hookahs: drinks on the left, hookah orders and
  * the guests' hookah calls (coals, too harsh…) on the right. Hookahs have
@@ -53,7 +59,9 @@ import { NotificationSetup } from "@/components/staff/NotificationSetup";
  * Sound does not depend on one channel: the live channel and web push alert
  * right away, and the 5-second refresh beeps by itself for anything they
  * missed (new ticket, cancellation, hookah call), plus its own reminder while
- * a ticket waits. One gate below makes sure each event beeps once.
+ * a ticket waits. One gate below makes sure each event beeps once. With no
+ * shift open the refresh slows to once a minute: the server announces the
+ * opening on the live channel.
  *
  * The order and its sound arrive together: an alert from the server fetches
  * fresh data at once and sounds when the order is on screen (or after 3 s at
@@ -65,12 +73,17 @@ type WakeLockSentinelLike = {
   addEventListener?: (type: "release", listener: () => void) => void;
 };
 
-// The server reminds every TICKET_REMINDER_MINUTES (2). The screen's own
-// reminder is the fallback for when that reminder does not arrive, so it
-// waits a bit longer and never doubles a server reminder.
+// The server reminds every TICKET_REMINDER_MINUTES (2, server env) on its own
+// tick. The screen's own reminder is the fallback for when that reminder does
+// not arrive, so it waits a bit longer and never doubles a server reminder:
+// keep it above the server's interval plus its tick if either is raised.
 const FALLBACK_REMINDER_MS = 165_000;
 // A cancellation heard from the server covers what the refresh sees this long.
 const CANCEL_MATCH_MS = 30_000;
+// No open shift: the refresh is only the fallback for the live channel.
+const NO_SHIFT_POLL_MS = 60_000;
+// A ticket notification this old has done its job once the order is on screen.
+const SEEN_NOTIFICATION_MS = 10_000;
 
 /** The ticket / call id inside a server alert tag. */
 function idFromTag(tag: string | null | undefined, prefix: string) {
@@ -85,6 +98,9 @@ function ticketIdFromTag(tag: string | null | undefined) {
 
 /** Reminders are merged per half of the screen: a hookah never mutes the bar. */
 const halfOf = (station: MenuSection | null | undefined) => (station === "HOOKAH" ? "HOOKAH" : "MAIN");
+
+/** Part of a ticket moved to another table is a copy with a new id and these two kept. */
+const originOf = (ticket: StationTicket) => `${ticket.createdAt}|${ticket.station}`;
 
 function useScreenWakeLock() {
   useEffect(() => {
@@ -144,12 +160,13 @@ function useScreenWakeLock() {
 
 function sortForStation(tickets: StationTicket[]) {
   const time = (value: string | null) => (value ? new Date(value).getTime() : 0);
-  const rank = { NEW: 0, ACCEPTED: 1, CANCELLED: 2 } as Record<string, number>;
+  // Not taken yet (kitchen) first, then what is being made, cancelled last.
+  const rank = (ticket: StationTicket) => (waitsForAccept(ticket) ? 0 : ticket.status === "CANCELLED" ? 2 : 1);
   return tickets
-    // READY / SERVED tickets are done as far as the station is concerned.
+    // SERVED («Готово») tickets are done as far as the station is concerned.
     .filter((ticket) => ticket.status === "NEW" || ticket.status === "ACCEPTED" || ticket.status === "CANCELLED")
     .sort((a, b) => {
-      const r = rank[a.status] - rank[b.status];
+      const r = rank(a) - rank(b);
       if (r !== 0) return r;
       if (a.status === "CANCELLED") return time(b.cancelledAt) - time(a.cancelledAt);
       return time(a.createdAt) - time(b.createdAt);
@@ -173,6 +190,7 @@ export default function StaffStationPage() {
   const [stationCall, setStationCall] = useState<StationCallState>(null);
   const [calling, setCalling] = useState(false);
   const [etaTarget, setEtaTarget] = useState<EtaTarget | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
   // Sound on at once where allowed, else at the next tap (see useArmedSound).
   const { soundOn, rearm } = useArmedSound(isAudioArmed);
   const [now, setNow] = useState(() => Date.now());
@@ -292,13 +310,19 @@ export default function StaffStationPage() {
 
   // What the previous refresh saw; null until the first one (nothing to
   // compare with yet — tickets already waiting get the reminder).
-  const snapshotRef = useRef<Map<string, { status: string; cancels: number }> | null>(null);
+  const snapshotRef = useRef<{
+    tickets: Map<string, { status: string; cancels: number }>;
+    origins: Set<string>;
+  } | null>(null);
   const callIdsRef = useRef<Set<string> | null>(null);
 
   const noticeTickets = useCallback(
     (next: StationTicket[]) => {
       const prev = snapshotRef.current;
-      snapshotRef.current = new Map(next.map((t) => [t.id, { status: t.status, cancels: t.cancellations.length }]));
+      snapshotRef.current = {
+        tickets: new Map(next.map((t) => [t.id, { status: t.status, cancels: t.cancellations.length }])),
+        origins: new Set(next.map(originOf)),
+      };
       ticketsRef.current = next;
       if (!prev) return;
 
@@ -307,10 +331,12 @@ export default function StaffStationPage() {
       const heard = heardRef.current;
 
       for (const ticket of next) {
-        const before = prev.get(ticket.id);
+        const before = prev.tickets.get(ticket.id);
         const table = ticket.table.code;
 
         if (!before && ticket.status === "NEW") {
+          // Split off to another table («Перенести»): not a new order.
+          if (prev.origins.has(originOf(ticket))) continue;
           const key = `new:${ticket.id}`;
           if (heard.has(key)) continue;
           heard.set(key, at);
@@ -352,14 +378,15 @@ export default function StaffStationPage() {
   );
 
   // Fallback reminder: the server's reminder normally comes every 2 minutes
-  // and keeps this one quiet; if it stops arriving, the screen reminds itself
-  // — each half (bar / hookahs) with its own sound.
+  // and keeps this one quiet; if it stops arriving, the screen reminds itself.
+  // Only for what waits for «Принять» (the kitchen) — the bar and the hookahs
+  // have no such step and are never reminded.
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (document.visibilityState !== "visible") return;
       const at = Date.now();
       const overdue = ticketsRef.current.filter(
-        (ticket) => ticket.status === "NEW" && at - new Date(ticket.createdAt).getTime() >= FALLBACK_REMINDER_MS
+        (ticket) => waitsForAccept(ticket) && at - new Date(ticket.createdAt).getTime() >= FALLBACK_REMINDER_MS
       );
       const halves = new Map(overdue.map((ticket) => [halfOf(ticket.station), ticket.station] as const));
       for (const [half, station] of halves) {
@@ -376,8 +403,8 @@ export default function StaffStationPage() {
   const split = sections.length > 1;
   const answersCalls = sections.includes("HOOKAH");
   // The station joins the open shift by itself, so the manager sees the
-  // kitchen / bar / hookah-zone iPads in «В смене».
-  const joinedRef = useRef(false);
+  // kitchen / bar / hookah-zone iPads in «В смене»: once per shift.
+  const joinedShiftRef = useRef<string | null>(null);
 
   // Refreshes may overlap (regular poll + one right after an alert): a slower,
   // older answer never overwrites a newer one.
@@ -401,8 +428,8 @@ export default function StaffStationPage() {
     }
 
     if (!result.ok) {
-      if (result.status === 409) {
-        joinedRef.current = false;
+      if (isNoShift(result)) {
+        joinedShiftRef.current = null;
         // No shift yet: whatever shows up once it opens is new.
         noticeTickets([]);
         if (answersCalls && !callIdsRef.current) callIdsRef.current = new Set();
@@ -412,8 +439,14 @@ export default function StaffStationPage() {
         flushSounds(startedAt);
         return;
       }
+      // The login belongs to another venue: to the login screen.
+      if (result.status === 409 && result.code === "STAFF_BRANCH_MISMATCH") {
+        notifyStaffUnauthorized();
+        return;
+      }
       setErr(result.error);
-      if (result.status === 0 || result.status >= 500) throw new Error(result.error);
+      // No answer: the poll backs off.
+      if (isNoAnswer(result)) throw new Error(result.error);
       return;
     }
 
@@ -424,18 +457,26 @@ export default function StaffStationPage() {
     setStationCall(result.data.stationCall);
     // The order is on screen now — and its alert sounds with it.
     flushSounds(startedAt);
+    if (document.visibilityState === "visible") void closeSeenTicketNotifications(SEEN_NOTIFICATION_MS);
 
-    if (!joinedRef.current) {
-      joinedRef.current = true;
+    // A server that sends the shift id: a shift closed and opened again in
+    // between is joined again; without it, once until "no shift" is seen.
+    const shiftKey =
+      "shiftId" in result.data && typeof result.data.shiftId === "string" ? result.data.shiftId : "open";
+    if (joinedShiftRef.current !== shiftKey) {
+      joinedShiftRef.current = shiftKey;
       void joinShift().then((r) => {
-        if (!r.ok) joinedRef.current = false;
+        if (!r.ok && joinedShiftRef.current === shiftKey) joinedShiftRef.current = null;
       });
     }
   }, [answersCalls, flushSounds, noticeCalls, noticeTickets]);
 
   usePolling(() => load(), {
-    activeMs: 5000,
-    idleMs: 15000,
+    activeMs: noShift ? NO_SHIFT_POLL_MS : 5000,
+    idleMs: noShift ? NO_SHIFT_POLL_MS : 15000,
+    // Orders sent during an outage show up within 15 s of it ending (the live
+    // channel reloads at once when it reconnects).
+    maxBackoffMs: 15000,
     immediate: true,
     enabled: !!staff,
   });
@@ -485,11 +526,11 @@ export default function StaffStationPage() {
     },
     [onServerAlert, refreshNow]
   );
-  useStaffPushEvents(onPush, { inAppAlert: false });
+  useStaffPushEvents(onPush);
 
   const visible = useMemo(() => sortForStation(tickets), [tickets]);
-  const waiting = visible.filter((ticket) => ticket.status === "NEW").length;
-  const cooking = visible.filter((ticket) => ticket.status === "ACCEPTED").length;
+  const waiting = visible.filter(waitsForAccept).length;
+  const cooking = visible.filter(isBeingMade).length;
 
   const run = async (ticket: StationTicket, action: "accept" | "ready") => {
     setBusyId(ticket.id);
@@ -575,14 +616,14 @@ export default function StaffStationPage() {
       // The kitchen reads dish names in Czech; the bar and the hookah zone as before.
       czechNames={staff?.role === "KITCHEN"}
       action={
-        ticket.status === "NEW"
+        waitsForAccept(ticket)
           ? {
               label: "Принять",
               tone: "primary",
               busy: busyId === ticket.id,
               onClick: () => void run(ticket, "accept"),
             }
-          : ticket.status === "ACCEPTED"
+          : isBeingMade(ticket)
           ? {
               // «По готовности»: whatever is still cooking, all at once.
               label: ticket.byReadiness ? "Всё готово" : "Готово",
@@ -609,8 +650,8 @@ export default function StaffStationPage() {
     callList: StaffCall[];
     empty: string;
   }) => {
-    const newCount = props.list.filter((ticket) => ticket.status === "NEW").length;
-    const makingCount = props.list.filter((ticket) => ticket.status === "ACCEPTED").length;
+    const newCount = props.list.filter(waitsForAccept).length;
+    const makingCount = props.list.filter(isBeingMade).length;
     return (
       <section
         data-half={props.hookah ? "hookah" : "bar"}
@@ -762,35 +803,56 @@ export default function StaffStationPage() {
         <div className="h-24" aria-hidden />
       </div>
 
-      {/* «Позвать официанта»: bottom corner, always at hand. */}
+      {/* «История» and «Позвать официанта»: bottom corner, always at hand. */}
       {!noShift ? (
-        <button
-          type="button"
-          disabled={calling}
-          onClick={() => void callWaiter()}
-          className={[
-            "fixed z-40 flex h-16 items-center gap-2.5 rounded-2xl px-5 text-lg font-semibold shadow-2xl shadow-black/60 transition active:scale-[0.98] disabled:opacity-60",
-            "bottom-[max(1rem,env(safe-area-inset-bottom))] right-[max(1rem,env(safe-area-inset-right))]",
-            stationCall?.waitingSince
-              ? "bg-amber-400 text-black"
+        <div className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] right-[max(1rem,env(safe-area-inset-right))] z-40 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setHistoryOpen(true)}
+            className="flex h-16 items-center gap-2 rounded-2xl border border-white/20 bg-[#1b1b22] px-4 text-lg font-semibold text-white/85 shadow-2xl shadow-black/60 transition active:scale-[0.98]"
+          >
+            <svg aria-hidden viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="2">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M12 7v5l3 2" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            История
+          </button>
+          <button
+            type="button"
+            disabled={calling}
+            onClick={() => void callWaiter()}
+            className={[
+              "flex h-16 items-center gap-2.5 rounded-2xl px-5 text-lg font-semibold shadow-2xl shadow-black/60 transition active:scale-[0.98] disabled:opacity-60",
+              stationCall?.waitingSince
+                ? "bg-amber-400 text-black"
+                : stationCall?.comingAt
+                ? "bg-emerald-400 text-black"
+                : "border border-white/20 bg-[#1b1b22] text-white",
+            ].join(" ")}
+          >
+            <svg aria-hidden viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9" strokeLinecap="round" strokeLinejoin="round" />
+              <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" strokeLinecap="round" />
+            </svg>
+            {/* Called and waiting: the same words, the colour says it (amber). */}
+            {calling
+              ? "Зовём…"
               : stationCall?.comingAt
-              ? "bg-emerald-400 text-black"
-              : "border border-white/20 bg-[#1b1b22] text-white",
-          ].join(" ")}
-        >
-          <svg aria-hidden viewBox="0 0 24 24" className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="2">
-            <path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9" strokeLinecap="round" strokeLinejoin="round" />
-            <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" strokeLinecap="round" />
-          </svg>
-          {/* Called and waiting: the same words, the colour says it (amber). */}
-          {calling
-            ? "Зовём…"
-            : stationCall?.comingAt
-            ? stationCall.comingRole === "MANAGER"
-              ? "Менеджер идёт"
-              : "Официант идёт"
-            : "Позвать официанта"}
-        </button>
+              ? stationCall.comingRole === "MANAGER"
+                ? "Менеджер идёт"
+                : "Официант идёт"
+              : "Позвать официанта"}
+          </button>
+        </div>
+      ) : null}
+
+      {historyOpen ? (
+        <TicketHistorySheet
+          large
+          czechNames={staff?.role === "KITCHEN"}
+          showStation={split}
+          onClose={() => setHistoryOpen(false)}
+        />
       ) : null}
     </div>
   );

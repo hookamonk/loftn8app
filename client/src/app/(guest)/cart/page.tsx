@@ -39,24 +39,18 @@ type PayableItem = {
 
 type Stage = {
   label: string;
-  tone: "info" | "success" | "error";
-  phase: "accepted" | "preparing" | "ready" | "cancelled";
+  phase: "accepted" | "preparing" | "ready";
 };
 
-function stageChipClass(tone: Stage["tone"]) {
-  if (tone === "success") return "border-gold/20 bg-gold/10 text-gold";
-  if (tone === "error") return "border-red-400/20 bg-red-500/10 text-red-200";
-  return "border-white/10 bg-white/8 text-white/80";
-}
-
+/**
+ * The stage of the orders still on the bill (never empty, cancelled ones left
+ * out). «ready» — every one of them served — is exactly when the server takes
+ * the payment request (ORDER_NOT_READY otherwise).
+ */
 function openTabStage(statuses: OrderStatus[], isCz: boolean): Stage {
-  const active = statuses.filter((status) => status !== "CANCELLED");
-  if (!active.length) return { label: isCz ? "Zrušeno" : "Cancelled", tone: "error", phase: "cancelled" };
-  if (active.every((status) => status === "DELIVERED"))
-    return { label: isCz ? "Připraveno" : "Ready", tone: "success", phase: "ready" };
-  if (active.some((status) => status === "IN_PROGRESS"))
-    return { label: isCz ? "Příprava" : "Preparing", tone: "success", phase: "preparing" };
-  return { label: isCz ? "Přijato" : "Accepted", tone: "success", phase: "accepted" };
+  if (statuses.every((status) => status === "DELIVERED")) return { label: isCz ? "Připraveno" : "Ready", phase: "ready" };
+  if (statuses.some((status) => status === "IN_PROGRESS")) return { label: isCz ? "Příprava" : "Preparing", phase: "preparing" };
+  return { label: isCz ? "Přijato" : "Accepted", phase: "accepted" };
 }
 
 function buildOpenTab(orders: NonNullable<ReturnType<typeof useGuestFeed>["feed"]>["orders"], isCz: boolean) {
@@ -120,16 +114,12 @@ function buildOpenTab(orders: NonNullable<ReturnType<typeof useGuestFeed>["feed"
 const card =
   "rounded-3xl border border-white/10 bg-white/6 p-3.5 backdrop-blur-xl shadow-[0_8px_28px_rgba(0,0,0,0.3)]";
 
-/** The «waiter, please» request in the guest's language (the server's text is English). */
-function requestText(status: "NEW" | "ACKED" | "DONE", isCz: boolean) {
+/** The «waiter, please» request in the guest's language. */
+function requestText(status: "NEW" | "ACKED", isCz: boolean) {
   if (status === "ACKED")
     return isCz
       ? { title: "Číšník je na cestě", description: "Číšník jde k vašemu stolu pro objednávku." }
       : { title: "Waiter is on the way", description: "A staff member is heading to your table to take the order." };
-  if (status === "DONE")
-    return isCz
-      ? { title: "Objednávka se zadává", description: "Obsluha právě zadává vaši objednávku." }
-      : { title: "Taken by staff", description: "The order is being entered by the staff." };
   return isCz
     ? { title: "Obsluha přivolána", description: "Obsluha vidí váš stůl a přijde přijmout objednávku." }
     : { title: "Waiter called", description: "The staff can see your table and will come to take the order." };
@@ -139,7 +129,7 @@ export default function CartPage() {
   const { isCz, ready } = useI18n();
   const venueName = ready ? getVenueName() : "LOFT№8";
   const { feed, refresh } = useGuestFeed();
-  const { me } = useAuth();
+  const { me, loading: authLoading } = useAuth();
   const { push } = useToast();
 
   const [payOpen, setPayOpen] = useState(false);
@@ -265,7 +255,8 @@ export default function CartPage() {
   }, [sheetClosed]);
 
   const openPaymentSheet = () => {
-    if (!openTab || tablePendingPayment || !isReady) return;
+    // Not known yet whether the guest is signed in: the button waits.
+    if (!openTab || tablePendingPayment || !isReady || authLoading) return;
 
     if (!me?.authenticated) {
       push({
@@ -349,6 +340,9 @@ export default function CartPage() {
         title: isCz ? "Chyba platby" : "Payment error",
         message: guestErrorText(e, isCz),
       });
+      // Refused because the table moved on (another guest is paying, a line
+      // got paid, an order is back in the kitchen): show what is true now.
+      void refresh();
     } finally {
       setSubmitting(false);
     }
@@ -471,7 +465,7 @@ export default function CartPage() {
               <div className="text-sm font-semibold text-white">
                 {isCz ? "Vaše objednávka" : "Your order"}
               </div>
-              <div className={`shrink-0 rounded-full border px-2.5 py-1 text-[11px] font-semibold ${stageChipClass(openTab.stage.tone)}`}>
+              <div className="shrink-0 rounded-full border border-gold/20 bg-gold/10 px-2.5 py-1 text-[11px] font-semibold text-gold">
                 {openTab.stage.label}
               </div>
             </div>
@@ -488,13 +482,7 @@ export default function CartPage() {
                     key={phase}
                     className={[
                       "h-1.5 rounded-full",
-                      openTab.stage.phase === "cancelled"
-                        ? "bg-red-400/85"
-                        : reached
-                          ? active && phase === "preparing"
-                            ? "animate-pulse bg-gold"
-                            : "bg-gold"
-                          : "bg-white/10",
+                      reached ? (active && phase === "preparing" ? "animate-pulse bg-gold" : "bg-gold") : "bg-white/10",
                     ].join(" ")}
                   />
                 );
@@ -547,7 +535,7 @@ export default function CartPage() {
               <>
                 <button
                   type="button"
-                  disabled={!isReady || submitting}
+                  disabled={!isReady || submitting || authLoading}
                   onClick={openPaymentSheet}
                   className="mt-3.5 h-11 w-full rounded-xl bg-white text-sm font-semibold text-black transition active:scale-[0.99] disabled:opacity-40"
                 >

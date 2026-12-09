@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import {
   getCurrentShift,
   getShiftReport,
+  isNoAnswer,
   listShiftReports,
   openShift,
   closeShift,
@@ -18,8 +19,11 @@ import { useStaffSession } from "@/providers/staffSession";
 import { useToast } from "@/providers/toast";
 import { NotificationSetup } from "@/components/staff/NotificationSetup";
 import { roleLabel } from "@/lib/staffRoles";
-import { money } from "@/lib/shiftReportFormat";
+import { clock, money } from "@/lib/shiftReportFormat";
 import { ShiftReportList } from "@/components/staff/ShiftReportList";
+
+// The manager's list shows the newest shifts only.
+const SHIFT_LIST_LIMIT = 10;
 
 const card =
   "rounded-3xl border border-white/10 bg-white/[0.05] p-3.5";
@@ -35,42 +39,38 @@ export default function StaffShiftPage() {
   const [reports, setReports] = useState<ShiftSummaryRow[] | null>(null);
   const [reportsFailed, setReportsFailed] = useState(false);
 
-  const [shift, setShift] = useState<ActiveShift | null>(null);
+  // undefined: not known yet (loading, or no answer) — never shown as «Не открыта».
+  const [shift, setShift] = useState<ActiveShift | null | undefined>(undefined);
+  const [shiftFailed, setShiftFailed] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const isAdmin = staff?.role === "ADMIN";
   const isManager = staff?.role === "MANAGER";
 
-  const load = async () => {
+  const load = useCallback(async () => {
     const r = await getCurrentShift();
     if (!r.ok) {
-      if (r.status === 401) setErr("Нужен вход");
+      setShiftFailed(true);
+      // No answer: the poll backs off until the server is back.
+      if (isNoAnswer(r)) throw new Error(r.error);
       return;
     }
+    setShiftFailed(false);
     setShift(r.data.shift);
-  };
+  }, []);
 
-  const { tick } = usePolling(() => load(), {
-    activeMs: 15000,
-    idleMs: 45000,
-    immediate: false,
-    enabled: !isAdmin,
-  });
+  const { tick } = usePolling(load, { activeMs: 15000, idleMs: 45000, enabled: !isAdmin });
 
   // The shell joins the open shift by itself (StaffShell): «В смене» shows it
   // right away instead of at the next poll.
   useEffect(() => subscribeStaffLiveSync(() => void tick()), [tick]);
 
-  useEffect(() => {
-    void load();
-  }, []);
-
   // The manager's shift reports (the open shift on top, live).
   const loadReports = useCallback(async () => {
-    const r = await listShiftReports();
+    const r = await listShiftReports(undefined, SHIFT_LIST_LIMIT);
     if (r.ok) {
-      setReports(r.data.shifts.slice(0, 10));
+      setReports(r.data.shifts);
       setReportsFailed(false);
     } else {
       setReportsFailed(true);
@@ -78,6 +78,7 @@ export default function StaffShiftPage() {
   }, []);
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- loads the list (async), again when a shift opens or closes
     if (isManager) void loadReports();
   }, [isManager, loadReports, shift?.id]);
 
@@ -123,13 +124,10 @@ export default function StaffShiftPage() {
     const r = await action();
     setBusy(false);
 
-    if (!r.ok) {
-      setErr(r.error || "Не удалось выполнить действие");
-      return;
-    }
-
-    push({ kind: "success", title: okTitle });
-    await load();
+    if (r.ok) push({ kind: "success", title: okTitle });
+    else setErr(r.error);
+    // Either way the screen shows the shift as it is now (opened from another phone…).
+    await load().catch(() => {});
   };
 
   const participants = shift?.participants ?? [];
@@ -163,27 +161,36 @@ export default function StaffShiftPage() {
           {shift ? (
             <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/12 px-3 py-1 text-xs font-semibold text-emerald-200">
               <span className="h-2 w-2 rounded-full bg-emerald-400" />
-              Открыта с {new Date(shift.openedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+              Открыта с {clock(shift.openedAt)}
             </span>
-          ) : (
+          ) : shift === null ? (
             <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-amber-400/30 bg-amber-400/10 px-3 py-1 text-xs font-semibold text-amber-200">
               <span className="h-2 w-2 rounded-full bg-amber-400" />
               Не открыта
             </span>
-          )}
+          ) : null}
         </div>
 
         <div className="mt-4 grid gap-2">
-          {!shift && isManager ? (
+          {shift === undefined ? (
+            shiftFailed ? (
+              <button
+                type="button"
+                onClick={() => void tick()}
+                className="text-left text-sm text-red-200/80"
+              >
+                Не удалось загрузить смену. Повторить
+              </button>
+            ) : (
+              <div className="text-sm text-white/50">Загрузка…</div>
+            )
+          ) : null}
+
+          {/* No shift: a manager opens it; everyone else waits (the shell's banner says so). */}
+          {shift === null && isManager ? (
             <button className={btnPrimary} disabled={busy} onClick={() => void run(openShift, "Смена открыта")}>
               Открыть смену
             </button>
-          ) : null}
-
-          {!shift && !isManager ? (
-            <div className="rounded-2xl border border-white/10 bg-black/20 px-4 py-3 text-sm text-white/55">
-              Дождитесь, пока менеджер откроет смену.
-            </div>
           ) : null}
 
           {shift && isManager ? (

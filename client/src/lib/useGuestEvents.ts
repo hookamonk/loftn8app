@@ -10,8 +10,11 @@ import { useEffect, useRef } from "react";
  */
 export function useGuestEvents(onPing: () => void, opts?: { enabled?: boolean }) {
   const enabled = opts?.enabled ?? true;
+  // Always the latest handler, without reconnecting when it changes.
   const onRef = useRef(onPing);
-  onRef.current = onPing;
+  useEffect(() => {
+    onRef.current = onPing;
+  });
 
   useEffect(() => {
     if (!enabled) return;

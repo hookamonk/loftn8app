@@ -198,6 +198,9 @@ self.addEventListener("notificationclick", (event) => {
         // `opened`: the person tapped an old notification — refresh the
         // screen, don't play its sound again.
         client.postMessage({ type: messageTypeFor(audience), payload: { ...data, ts: Date.now(), opened: true } });
+        // A staff screen already there only refreshes: a reload would lose a
+        // station's sound unlock and its screen wake lock.
+        if (wantsStaff && isSamePage(client, url)) return;
         if ("navigate" in client && url) {
           try {
             await client.navigate(url);
@@ -212,6 +215,16 @@ self.addEventListener("notificationclick", (event) => {
     })()
   );
 });
+
+function isSamePage(client, url) {
+  try {
+    const here = new URL(client.url);
+    const there = new URL(url, client.url);
+    return here.pathname === there.pathname && here.search === there.search;
+  } catch {
+    return false;
+  }
+}
 
 function isStaffWindow(client) {
   try {

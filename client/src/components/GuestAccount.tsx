@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { api, errorText } from "@/lib/api";
+import { api } from "@/lib/api";
 import { disableGuestPushOnLogout } from "@/lib/guestPush";
+import { forgetLastEmail } from "@/lib/guestFlow";
 import { getStoredVenueSlug, getVenueName, getVenueShortName, resolveVenueSlug, setVenueSlug } from "@/lib/venue";
-import { guestErrorText } from "@/lib/guestErrors";
+import { errorCode, guestErrorText } from "@/lib/guestErrors";
 import { useAuth } from "@/providers/auth";
 import { useI18n } from "@/providers/i18n";
 import { useToast } from "@/providers/toast";
@@ -14,11 +15,11 @@ import { useEscapeToClose } from "@/lib/useModalA11y";
 import type { AccountOverviewResponse } from "@/types";
 
 /**
- * Весь аккаунт гостя на одном коротком экране: карта, три строки и выход.
- * Всё, что длиннее строки — профиль, пароль, чеки — открывается шторкой поверх
- * текущего экрана, поэтому сам кабинет никогда не разрастается.
+ * The guest's whole account on one short screen: the card, three rows and
+ * sign-out. Anything longer than a row (profile, password, receipts) opens in
+ * a sheet over the screen, so the account itself never grows.
  *
- * Общий для вкладки «Профиль» (гость за столом) и /cabinet (гость без стола).
+ * Shared by the «Profil» tab (guest at a table) and /cabinet (no table).
  */
 
 type SheetMode = "profile" | "password" | "receipts";
@@ -28,28 +29,9 @@ function initials(name: string) {
   return ((words[0]?.[0] ?? "") + (words[1]?.[0] ?? "")).toUpperCase() || "—";
 }
 
-/** Группируем номер, чтобы он читался как настоящая карта лояльности. */
+/** Grouped so the number reads like a real loyalty card. */
 function formatCardNumber(value: string) {
   return (value.match(/.{1,3}/g) ?? [value]).join(" ");
-}
-
-function humanError(message: string, isCz: boolean, error?: unknown) {
-  const raw = String(message || "");
-  if (raw.includes("EMAIL_IN_USE"))
-    return isCz ? "Tento e-mail už používá jiný účet." : "This email is already used by another account.";
-  if (raw.includes("PHONE_IN_USE"))
-    return isCz ? "Toto číslo už používá jiný účet." : "This phone is already used by another account.";
-  if (raw.includes("EMAIL_INVALID")) return isCz ? "Neplatný e-mail." : "Invalid email.";
-  if (raw.includes("EMAIL_REQUIRED")) return isCz ? "E-mail je povinný." : "Email is required.";
-  if (raw.includes("NAME_REQUIRED")) return isCz ? "Jméno je povinné." : "Name is required.";
-  if (raw.includes("CURRENT_PASSWORD_REQUIRED"))
-    return isCz ? "Zadejte aktuální heslo." : "Enter your current password.";
-  if (raw.includes("PASSWORD_INVALID"))
-    return isCz ? "Aktuální heslo není správné." : "Current password is incorrect.";
-  if (raw.includes("PASSWORD_TOO_SHORT"))
-    return isCz ? "Heslo musí mít alespoň 6 znaků." : "Password must be at least 6 characters.";
-  // Everything else in the guest's language (never the server's English text).
-  return guestErrorText(error, isCz);
 }
 
 function methodText(method: "CARD" | "CASH", isCz: boolean) {
@@ -104,14 +86,17 @@ function Sheet({
   onClose: () => void;
   children: React.ReactNode;
 }) {
+  const { isCz } = useI18n();
+  const titleId = useId();
   useEscapeToClose(open, onClose);
   if (!open) return null;
 
   return (
     <div
-      className="fixed inset-0 z-[95] flex items-end justify-center bg-black/70 px-4 pb-4 backdrop-blur-sm sm:items-center"
+      className="fixed inset-0 z-[95] flex items-end justify-center bg-black/70 px-4 pb-[max(1rem,env(safe-area-inset-bottom))] backdrop-blur-sm sm:items-center"
       role="dialog"
       aria-modal="true"
+      aria-labelledby={titleId}
       onClick={onClose}
     >
       <div
@@ -119,11 +104,13 @@ function Sheet({
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3">
-          <div className="text-sm font-semibold text-white">{title}</div>
+          <div id={titleId} className="text-sm font-semibold text-white">
+            {title}
+          </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close"
+            aria-label={isCz ? "Zavřít" : "Close"}
             className="grid h-8 w-8 shrink-0 place-items-center rounded-xl border border-white/10 bg-white/[0.06] text-sm text-white/60 transition hover:text-white"
           >
             ✕
@@ -174,55 +161,52 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
   const router = useRouter();
   const { isCz, locale } = useI18n();
   const { push } = useToast();
-  const { me, loading, refresh } = useAuth();
+  const { me, loading, refresh, setAuthenticated } = useAuth();
   const { clearSession } = useSession();
 
   const [overview, setOverview] = useState<AccountOverviewResponse | null>(null);
-  const [pageLoading, setPageLoading] = useState(true);
+  // The overview failed to load (offline, server down): shown with a retry instead of a skeleton forever.
+  const [loadError, setLoadError] = useState<unknown>(null);
+  // «Zkusit znovu»: bumping it loads the overview again.
+  const [reloadKey, setReloadKey] = useState(0);
   const [sheet, setSheet] = useState<SheetMode | null>(null);
   const [openReceiptId, setOpenReceiptId] = useState<string | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingPassword, setSavingPassword] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
+  // Signed out here: the guest goes home, not to the sign-in page.
+  const signedOutRef = useRef(false);
 
   // The e-mail is the account's login: shown, never changed here.
   const [profileForm, setProfileForm] = useState({ name: "", phone: "" });
   const [passwordForm, setPasswordForm] = useState({ current: "", next: "", repeat: "" });
 
+  // Loaded once per account: a refreshed `me` of the same guest (after saving
+  // the profile) doesn't reload it.
+  const userId = me.authenticated ? me.user.id : null;
   useEffect(() => {
     if (loading) return;
 
-    if (!me.authenticated) {
-      router.replace("/auth?next=/cabinet");
+    if (!userId) {
+      if (!signedOutRef.current) router.replace("/auth?next=/cabinet");
       return;
     }
 
     let cancelled = false;
-
-    const load = async () => {
-      setPageLoading(true);
-      try {
-        const next = await api<AccountOverviewResponse>("/account/overview");
-        if (!cancelled) setOverview(next);
-      } catch (error: unknown) {
-        if (!cancelled) {
-          push({
-            kind: "error",
-            title: isCz ? "Chyba" : "Error",
-            message: humanError(errorText(error), isCz, error),
-          });
-        }
-      } finally {
-        if (!cancelled) setPageLoading(false);
+    api<AccountOverviewResponse>("/account/overview").then(
+      (next) => {
+        if (cancelled) return;
+        setOverview(next);
+        setLoadError(null);
+      },
+      (error: unknown) => {
+        if (!cancelled) setLoadError(error);
       }
-    };
-
-    void load();
+    );
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, me]);
+  }, [loading, userId, reloadKey, router]);
 
   useEffect(() => {
     if (!overview) return;
@@ -232,9 +216,9 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
     });
   }, [overview]);
 
-  // Кэшбэк копится и тратится ПО ТОЧКАМ, поэтому карта показывает баланс того
-  // филиала, в котором гость сейчас находится. Без выбранного филиала (кабинет
-  // вне стола) — тот, где у гостя есть кэшбэк по истории, а не «Žižkov» наугад.
+  // Cashback is earned and spent PER VENUE, so the card shows the balance of
+  // the venue the guest is in. Without one (account outside a table): the
+  // venue the guest's cashback history is in, never a guessed one.
   const venue = useMemo(() => {
     const history = overview?.loyalty.history ?? [];
     const balanceOf = (slug: string | null) => {
@@ -301,11 +285,7 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
         message: isCz ? "Profil byl aktualizován." : "Your profile was updated.",
       });
     } catch (error: unknown) {
-      push({
-        kind: "error",
-        title: isCz ? "Chyba" : "Error",
-        message: humanError(errorText(error), isCz, error),
-      });
+      push({ kind: "error", title: isCz ? "Chyba" : "Error", message: guestErrorText(error, isCz) });
     } finally {
       setSavingProfile(false);
     }
@@ -330,7 +310,12 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
       push({
         kind: "error",
         title: isCz ? "Chyba" : "Error",
-        message: humanError(errorText(error), isCz, error),
+        message:
+          errorCode(error) === "PASSWORD_INVALID"
+            ? isCz
+              ? "Aktuální heslo není správné."
+              : "Current password is incorrect."
+            : guestErrorText(error, isCz),
       });
     } finally {
       setSavingPassword(false);
@@ -340,8 +325,8 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
   const signOut = async () => {
     if (signingOut) return;
 
-    // Никогда не отвязываем аккаунт посреди заказа или оплаты — гость потерял бы
-    // и счёт, и кэшбэк за него.
+    // Never detach the account mid-order or mid-payment: the guest would lose
+    // the bill and its cashback.
     if (blockSignOut?.blocked) {
       push({ kind: "error", title: isCz ? "Zatím se nelze odhlásit" : "Can't sign out yet", message: blockSignOut.reason });
       return;
@@ -351,17 +336,42 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
     try {
       // Detach this phone from the account first (needs the account cookie).
       await disableGuestPushOnLogout();
-      await api("/auth/guest/logout", { method: "POST" }).catch(() => {});
+      const signedOut = await api("/auth/guest/logout", { method: "POST" }).then(
+        () => true,
+        () => false
+      );
       clearSession();
       setVenueSlug(null);
-      await refresh();
+      forgetLastEmail();
+      signedOutRef.current = true;
+      // Signed out for sure: say so at once. No answer: ask who is signed in.
+      if (signedOut) setAuthenticated({ authenticated: false });
+      else await refresh();
       router.replace("/");
     } finally {
       setSigningOut(false);
     }
   };
 
-  if (loading || pageLoading || !overview) {
+  if (!overview && loadError) {
+    return (
+      <div className="rounded-2xl border border-red-400/25 bg-red-500/10 p-3 text-xs text-red-200">
+        <div>{guestErrorText(loadError, isCz)}</div>
+        <button
+          type="button"
+          onClick={() => {
+            setLoadError(null);
+            setReloadKey((key) => key + 1);
+          }}
+          className="mt-2 font-semibold text-white underline underline-offset-4"
+        >
+          {isCz ? "Zkusit znovu" : "Try again"}
+        </button>
+      </div>
+    );
+  }
+
+  if (loading || !overview) {
     return (
       <div className="animate-pulse space-y-2.5">
         <div className="h-40 rounded-3xl border border-white/10 bg-white/[0.04]" />
@@ -375,7 +385,7 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
 
   return (
     <div className="space-y-2.5">
-      {/* ===== Карта гостя ===== */}
+      {/* The guest's card */}
       <div className="relative overflow-hidden rounded-3xl border border-gold/20 bg-[linear-gradient(145deg,#1b160d_0%,#120f0a_55%,#0c0a07_100%)] p-4 shadow-[0_14px_40px_rgba(0,0,0,0.45)]">
         <div className="pointer-events-none absolute -right-8 -top-10 h-28 w-28 rounded-full bg-gold/12 blur-3xl" />
 
@@ -425,7 +435,7 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
         </div>
       </div>
 
-      {/* ===== Действия ===== */}
+      {/* Actions */}
       <div className="divide-y divide-white/[0.06] overflow-hidden rounded-2xl border border-white/10 bg-white/[0.04]">
         <Row label={isCz ? "Profil" : "Profile"} onClick={() => setSheet("profile")} />
         <Row
@@ -445,7 +455,7 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
         <div className="px-1 text-center text-[11px] leading-5 text-white/35">{blockSignOut.reason}</div>
       ) : null}
 
-      {/* ===== Шторка: профиль ===== */}
+      {/* Sheet: profile */}
       <Sheet
         open={sheet === "profile"}
         title={isCz ? "Profil" : "Profile"}
@@ -481,7 +491,7 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
         </div>
       </Sheet>
 
-      {/* ===== Шторка: пароль ===== */}
+      {/* Sheet: password */}
       <Sheet
         open={sheet === "password"}
         title={isCz ? "Změnit heslo" : "Change password"}
@@ -526,7 +536,7 @@ export function GuestAccount({ blockSignOut }: { blockSignOut?: { blocked: boole
         </div>
       </Sheet>
 
-      {/* ===== Шторка: чеки ===== */}
+      {/* Sheet: receipts */}
       <Sheet
         open={sheet === "receipts"}
         title={isCz ? "Moje účtenky" : "My receipts"}

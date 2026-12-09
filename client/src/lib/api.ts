@@ -1,5 +1,5 @@
 import { ensureBackendWarm, markBackendWarm } from "@/lib/backendWarmup";
-import { getVenueSlug } from "@/lib/venue";
+import { getStoredVenueSlug } from "@/lib/venue";
 import { RETRYABLE_STATUS, getRequestKey, retryDelay, sleep, withNoStoreQuery } from "@/lib/http";
 
 const API = "/api";
@@ -13,9 +13,9 @@ type FetchOptions = Omit<RequestInit, "headers"> & {
 const GET_TIMEOUT_MS = 8000;
 
 /**
- * A failed API call. `message` is the server's text (screens that only show it
- * keep working); `code` is the stable error code ("PASSWORD_INVALID", …) that
- * screens translate into the guest's language.
+ * A failed API call. `message` is the server's text; `code` is the stable
+ * error code ("PASSWORD_INVALID", …) that screens translate into the guest's
+ * language (lib/guestErrors.ts).
  */
 export class ApiError extends Error {
   code: string | null;
@@ -29,11 +29,12 @@ export class ApiError extends Error {
   }
 }
 
-/** "CODE message" — what the screens' error translators look the code up in. */
-export function errorText(error: unknown) {
-  if (error instanceof ApiError) return `${error.code ?? ""} ${error.message}`.trim();
-  return error instanceof Error ? error.message : "";
-}
+/**
+ * A guest request was refused with 401 AUTH_REQUIRED: the account cookie is no
+ * longer valid (e.g. the password was changed on another device). AuthProvider
+ * listens and asks /auth/guest/me who is signed in.
+ */
+export const GUEST_AUTH_LOST_EVENT = "loftn8:guest-auth-lost";
 
 const inFlightGetRequests = new Map<string, Promise<unknown>>();
 
@@ -43,7 +44,8 @@ export async function api<T>(path: string, options: FetchOptions = {}): Promise<
 
   const method = String(options.method ?? "GET").toUpperCase();
   const maxAttempts = method === "GET" ? 3 : 1;
-  const venueSlug = typeof window !== "undefined" ? getVenueSlug() : undefined;
+  // No venue chosen yet (no QR scanned): no header — the server never guesses one.
+  const venueSlug = typeof window !== "undefined" ? (getStoredVenueSlug() ?? undefined) : undefined;
 
   if (method !== "GET") {
     await ensureBackendWarm();
@@ -130,6 +132,9 @@ async function performRequest<T>(
       const msg = body && "message" in body ? String(body.message) : `HTTP ${res.status}`;
       const code = body && typeof body.error === "string" ? body.error : null;
       const apiError = new ApiError(msg, code, res.status);
+      if (res.status === 401 && code === "AUTH_REQUIRED") {
+        window.dispatchEvent(new Event(GUEST_AUTH_LOST_EVENT));
+      }
 
       // Only a sleeping / restarting backend is worth another try (reads only);
       // any other answer (4xx) is final and goes straight to the screen.

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { armAudio, isAudioArmed, type StaffAlertKind } from "@/lib/staffAlerts";
+import { isAudioArmed, primeAlerts, type StaffAlertKind } from "@/lib/staffAlerts";
 import type { MenuSection } from "@/types";
 
 /*
@@ -17,7 +17,7 @@ export const REMINDER_MERGE_MS = 45_000;
  * this long; if the data can't be fetched this fast, it sounds anyway — an
  * alert must never go unheard.
  */
-export const SOUND_WAIT_MAX_MS = 3000;
+const SOUND_WAIT_MAX_MS = 3000;
 /** How long a heard alert is remembered. */
 export const HEARD_TTL_MS = 15 * 60_000;
 
@@ -86,7 +86,7 @@ export function useArmedSound(initial: boolean | (() => boolean)) {
 
   useEffect(() => {
     const sync = () => setSoundOn(isAudioArmed());
-    const prime = () => void armAudio().then(sync);
+    const prime = () => void primeAlerts().then(sync);
     const onVisible = () => {
       if (document.visibilityState === "visible") prime();
     };
@@ -104,7 +104,7 @@ export function useArmedSound(initial: boolean | (() => boolean)) {
   }, []);
 
   const rearm = useCallback(() => {
-    void armAudio().then(() => setSoundOn(isAudioArmed()));
+    void primeAlerts().then(() => setSoundOn(isAudioArmed()));
   }, []);
 
   return { soundOn, rearm };

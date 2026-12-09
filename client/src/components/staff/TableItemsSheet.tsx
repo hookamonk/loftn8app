@@ -41,6 +41,9 @@ function Sheet({ target, onClose, onDone }: { target: TableItemsTarget; onClose:
   const [busy, setBusy] = useState(false);
   const [reason, setReason] = useState("");
   const [tables, setTables] = useState<TableChoice[] | null>(null);
+  const [tablesFailed, setTablesFailed] = useState(false);
+  // Bumped by «Повторить»: loads the tables again.
+  const [tablesAttempt, setTablesAttempt] = useState(0);
   const [toTable, setToTable] = useState<TableChoice | null>(null);
   const count = target.lines.reduce((sum, line) => sum + line.qty, 0);
   const lines = target.lines.map(({ orderItemId, qty }) => ({ orderItemId, qty }));
@@ -50,13 +53,13 @@ function Sheet({ target, onClose, onDone }: { target: TableItemsTarget; onClose:
     let alive = true;
     void listTableChoices().then((r) => {
       if (!alive) return;
+      setTablesFailed(!r.ok);
       if (r.ok) setTables(r.data.tables.filter((table) => table.id !== target.tableId));
-      else push({ kind: "error", title: "Столы не загрузились", message: r.error });
     });
     return () => {
       alive = false;
     };
-  }, [target.mode, target.tableId, push]);
+  }, [target.mode, target.tableId, tablesAttempt]);
 
   const submit = async () => {
     if (busy) return;
@@ -101,7 +104,20 @@ function Sheet({ target, onClose, onDone }: { target: TableItemsTarget; onClose:
           onChange={(e) => setReason(e.target.value)}
         />
       ) : tables === null ? (
-        <div className="mt-3 text-sm text-white/50">Загружаем столы…</div>
+        tablesFailed ? (
+          <button
+            type="button"
+            onClick={() => {
+              setTablesFailed(false);
+              setTablesAttempt((attempt) => attempt + 1);
+            }}
+            className="mt-3 block text-left text-sm text-red-200/80"
+          >
+            Столы не загрузились. Повторить
+          </button>
+        ) : (
+          <div className="mt-3 text-sm text-white/50">Загружаем столы…</div>
+        )
       ) : (
         <div className="mt-3 grid grid-cols-4 gap-2">
           {tables.map((table) => (

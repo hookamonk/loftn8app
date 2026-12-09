@@ -221,11 +221,14 @@ export default function CallPage() {
   const messageStatus = serviceStatus(messageLatest, "message", now, isCz);
 
   const isRegistered = Boolean(me?.authenticated);
+  // Known to be signed out (not just "not answered yet").
+  const signedOut = !loading && !isRegistered;
 
   const send = async (type: "WAITER" | "HOOKAH" | "HELP", text?: string) => {
-    if (busy) return;
+    // Not known yet whether the guest is signed in: the buttons wait.
+    if (busy || loading) return;
 
-    if (!isRegistered) {
+    if (signedOut) {
       push({
         kind: "info",
         title: isCz ? "Vyžaduje registraci" : "Registration required",
@@ -275,7 +278,7 @@ export default function CallPage() {
           <h1 className="text-xl font-semibold text-white">{isCz ? "Obsluha" : "Staff"}</h1>
           <div className="mt-0.5 text-[11px] tracking-[0.18em] text-white/35">{venueName}</div>
 
-          {!loading && !isRegistered ? (
+          {signedOut ? (
             <div className="mt-2 text-xs leading-5 text-white/60">
               {isCz
                 ? "Jste v režimu hosta — dostupné je jen menu. Zaregistrujte se, abyste mohli objednávat."
@@ -286,7 +289,7 @@ export default function CallPage() {
 
         <div className="grid gap-2.5">
           <ActionCard
-            disabled={busy || waiterCalled}
+            disabled={busy || loading || waiterCalled}
             title={isCz ? "Zavolat číšníka" : "Call the waiter"}
             subtitle={isCz ? "Přijde přijmout objednávku" : "They'll come to take your order"}
             status={waiterStatus}
@@ -296,18 +299,21 @@ export default function CallPage() {
 
           <HookahCard
             isCz={isCz}
-            disabled={busy || Boolean(hookahOpen)}
+            disabled={busy || loading || Boolean(hookahOpen)}
             status={hookahStatus}
             onPick={(code) => void send("HOOKAH", code)}
           />
         </div>
 
         <div className="mt-2.5 rounded-3xl border border-white/10 bg-white/6 p-3.5 backdrop-blur-xl shadow-[0_8px_28px_rgba(0,0,0,0.3)]">
-          <div className="text-sm font-semibold text-white">
+          <label htmlFor="staff-message" className="block text-sm font-semibold text-white">
             {isCz ? "Zpráva pro obsluhu" : "Message to the staff"}
-          </div>
+          </label>
 
           <textarea
+            id="staff-message"
+            // The server takes at most 500 characters.
+            maxLength={500}
             className="mt-2 w-full resize-none rounded-2xl border border-white/10 bg-black/30 px-3 py-2 text-sm text-white placeholder:text-white/40 outline-none focus:border-white/25"
             placeholder={
               isCz
@@ -321,7 +327,7 @@ export default function CallPage() {
 
           <button
             type="button"
-            disabled={busy || !msg.trim()}
+            disabled={busy || loading || !msg.trim()}
             className="mt-3 h-11 w-full rounded-xl border border-white/10 bg-white/10 text-sm font-semibold text-white transition active:scale-[0.99] disabled:opacity-40"
             onClick={() => void send("HELP", msg.trim())}
           >
