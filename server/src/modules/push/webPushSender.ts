@@ -1,12 +1,16 @@
+import type { RequestHandler } from "express";
 import webpush from "web-push";
+import { z } from "zod";
 import { env } from "../../config/env";
+import { HttpError } from "../../utils/httpError";
 
 /**
  * Shared web-push transport for staff AND guest notifications.
  *
  * Owns the VAPID setup, the per-send timeout, the single retry on transient
  * errors and the detection of dead endpoints (404 / 410). Who the recipients
- * are and what to do with a dead endpoint is decided by the caller.
+ * are and what to do with a dead endpoint is decided by the caller. Also the
+ * pieces both subscribe routes share (staff and guest).
  */
 
 export type WebPushSubscriptionRow = {
@@ -16,7 +20,7 @@ export type WebPushSubscriptionRow = {
   auth: string;
 };
 
-export type WebPushPayload = {
+type WebPushPayload = {
   title: string;
   body: string;
   url?: string;
@@ -30,7 +34,7 @@ export type WebPushPayload = {
   [key: string]: unknown;
 };
 
-export type WebPushResult = { ok: number; failed: number; removed: number };
+type WebPushResult = { ok: number; failed: number; removed: number };
 
 const SEND_TIMEOUT_MS = 10_000;
 // Push providers occasionally return transient errors; one quick retry covers
@@ -74,7 +78,7 @@ const PUSH_HOSTS = [
 ];
 const PUSH_HOST_SUFFIXES = [".push.apple.com", ".push.services.mozilla.com", ".notify.windows.com", ".wns.windows.com"];
 
-export function isAllowedPushEndpoint(endpoint: string) {
+function isAllowedPushEndpoint(endpoint: string) {
   let url: URL;
   try {
     url = new URL(endpoint);
@@ -94,7 +98,35 @@ export function isAllowedPushEndpoint(endpoint: string) {
   return allowed;
 }
 
-export function uniqueTag(base: string) {
+/** Refuses an endpoint that is not a real browser push service. */
+export function assertAllowedPushEndpoint(endpoint: string) {
+  if (!isAllowedPushEndpoint(endpoint)) {
+    throw new HttpError(400, "PUSH_ENDPOINT_INVALID", "Unsupported push endpoint");
+  }
+}
+
+// A push service address is a few hundred characters; the keys are short base64.
+const PushEndpoint = z.string().url().max(2048);
+
+/** A browser's PushSubscription, as the staff and the guest app send it. */
+export const PushSubscriptionSchema = z.object({
+  endpoint: PushEndpoint,
+  keys: z.object({
+    p256dh: z.string().min(10).max(256),
+    auth: z.string().min(10).max(256),
+  }),
+});
+
+export const PushEndpointSchema = z.object({ endpoint: PushEndpoint });
+
+/** GET …/vapid-public-key: the key browsers subscribe with. */
+export const sendVapidPublicKey: RequestHandler = (_req, res) => {
+  const key = env.VAPID_PUBLIC_KEY;
+  if (!key) throw new HttpError(500, "VAPID_NOT_CONFIGURED", "VAPID_PUBLIC_KEY missing");
+  res.json({ publicKey: key });
+};
+
+function uniqueTag(base: string) {
   return `${base}:${Date.now()}:${Math.random().toString(16).slice(2, 8)}`;
 }
 
@@ -128,6 +160,16 @@ export async function sendWebPush(
 
   ensureConfiguredOrThrow();
 
+  let ok = 0;
+  let failed = 0;
+  let removed = 0;
+
+  // Subscriptions saved before the endpoint check existed: one outside the
+  // list is never posted to, but kept (the check logs its host) — a real
+  // push service missing from the list must not lose its devices for good.
+  const allowed = subs.filter((s) => isAllowedPushEndpoint(s.endpoint));
+  failed += subs.length - allowed.length;
+
   const safePayload: WebPushPayload = {
     ...payload,
     ts: payload.ts ?? Date.now(),
@@ -139,12 +181,8 @@ export async function sendWebPush(
 
   const json = JSON.stringify(safePayload);
 
-  let ok = 0;
-  let failed = 0;
-  let removed = 0;
-
   await Promise.all(
-    subs.map(async (s) => {
+    allowed.map(async (s) => {
       try {
         await sendOnce(s, json);
         ok += 1;

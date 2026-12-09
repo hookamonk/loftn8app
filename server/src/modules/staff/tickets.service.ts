@@ -10,12 +10,13 @@ import { paidQtyByOrderItemId, parsePaymentItemsJson } from "../payments/payment
 import { emitStaffEvent, type StaffEventKind } from "./staffEvents";
 import { pushToVenueRoles, type PushPayload } from "./push.service";
 import {
+  ACCEPT_SECTIONS,
   SECTION_LABEL,
   canCancelItems,
-  canDeliver,
   canPrepare,
-  deliverRolesFor,
+  carryRolesFor,
   isStationRole,
+  needsAccept,
   prepareRolesFor,
   ticketSectionsForRole,
 } from "./roles";
@@ -26,28 +27,34 @@ import { toPublicTable } from "./tableView";
  * one ticket per station (kitchen / bar / hookah). The hookah tickets go to the
  * bar tablet, on their own half of the screen.
  *
- *   NEW ──«Принять»──▶ ACCEPTED ──«Готово»──▶ READY ──«Выдано»──▶ SERVED
- *   hookah:  NEW ──«Принять»──▶ ACCEPTED ──«Готово»──▶ SERVED
+ *   kitchen:         NEW ──«Принять»──▶ ACCEPTED ──«Готово»──▶ SERVED
+ *   bar, hookahs:    NEW ──«Готово»──▶ SERVED   (no «Принять», see needsAccept)
  *
- * The station accepts and finishes it, the waiter carries it out. A hookah is
- * carried out by whoever made it, so its «Готово» puts it on the table.
+ * The station accepts and finishes it; «Готово» puts it on its way to the
+ * table — the waiter is alerted and carries it out, nobody marks «Выдано». A
+ * hookah is carried out by whoever made it, so nobody is alerted for it.
  *
  * «По готовности» (the waiter's choice when sending 2+ dishes): the kitchen
- * marks each dish ready on its own, the waiter gets a "ready" alert and
- * carries out what is ready («Выдано») — the ticket is READY when every dish
- * is, SERVED when every dish was carried out. A NEW ticket re-alerts its station every few minutes until someone
- * accepts it. Order.status is derived from the tickets, so the guest side
- * (feed, "you can pay now") keeps working exactly as before.
+ * marks each dish ready on its own and the waiter hears about each batch; the
+ * ticket is SERVED once every dish is ready. A NEW kitchen ticket re-alerts its
+ * station every few minutes until someone accepts it. Order.status is derived from the
+ * tickets, so the guest side (feed, "you can pay now") follows by itself.
+ *
+ * Every change of a ticket's status runs under its order's row lock (taken
+ * after the table's, like every bill writer): a station tap, a cancel and a
+ * move of the same lines never interleave.
  */
 
 type Tx = Prisma.TransactionClient;
 
 const SECTION_ORDER: MenuSection[] = ["DISHES", "DRINKS", "HOOKAH"];
-const ACTIVE_STATUSES: TicketStatus[] = ["NEW", "ACCEPTED", "READY"];
-// A station keeps seeing a cancelled ticket (crossed out) for this long, so a
-// card never just vanishes from under the cook.
-const CANCELLED_VISIBLE_MS = 10 * 60_000;
-const SERVED_LIST_LIMIT = 60;
+const COOKING: TicketStatus[] = ["NEW", "ACCEPTED"];
+// A finished card stays on screen this long: a cancelled one (crossed out) on
+// the station, so it never just vanishes from under the cook; a ready one under
+// the waiter's «Готово · несите», so a missed alert can still be seen.
+const DONE_VISIBLE_MS = 10 * 60_000;
+// «История» on a station: everything it got this shift (a busy night stays far below).
+const HISTORY_LIMIT = 500;
 
 const READY_TITLE: Record<MenuSection, string> = {
   DISHES: "Еда готова",
@@ -59,13 +66,27 @@ const READY_TITLE: Record<MenuSection, string> = {
 /* Order status                                                             */
 /* ------------------------------------------------------------------------ */
 
-/** Null = the order only has lines from before station tickets; leave it be. */
-export function deriveOrderStatus(ticketStatuses: TicketStatus[], itemCount: number): OrderStatus | null {
+/**
+ * Made and on its way. READY only exists from before «Готово» meant served
+ * (migration 20261208130000 turns it into SERVED); until then it counts the
+ * same, so it never holds a bill back.
+ */
+const DONE: TicketStatus[] = ["SERVED", "READY"];
+
+/**
+ * Null = the order only has lines from before station tickets; leave it be.
+ * Being made («Preparing» for the guests) = the kitchen took it, or anything
+ * went to the bar / the hookahs (no «Принять» there: made right away).
+ */
+function deriveOrderStatus(
+  tickets: Array<{ status: TicketStatus; station: MenuSection }>,
+  itemCount: number
+): OrderStatus | null {
   if (itemCount <= 0) return "CANCELLED";
-  const live = ticketStatuses.filter((status) => status !== "CANCELLED");
+  const live = tickets.filter((ticket) => ticket.status !== "CANCELLED");
   if (live.length === 0) return null;
-  if (live.every((status) => status === "SERVED")) return "DELIVERED";
-  if (live.some((status) => status !== "NEW")) return "IN_PROGRESS";
+  if (live.every((ticket) => DONE.includes(ticket.status))) return "DELIVERED";
+  if (live.some((ticket) => ticket.status !== "NEW" || !needsAccept(ticket.station))) return "IN_PROGRESS";
   return "NEW";
 }
 
@@ -91,15 +112,12 @@ export async function refreshOrderStatus(tx: Tx, orderId: string): Promise<Order
       tableId: true,
       status: true,
       _count: { select: { items: true } },
-      tickets: { select: { status: true } },
+      tickets: { select: { status: true, station: true } },
     },
   });
   if (!order) return null;
 
-  const next = deriveOrderStatus(
-    order.tickets.map((ticket) => ticket.status),
-    order._count.items
-  );
+  const next = deriveOrderStatus(order.tickets, order._count.items);
   if (!next || next === order.status) {
     return { orderId, tableId: order.tableId, before: order.status, after: order.status, changed: false };
   }
@@ -118,17 +136,11 @@ export function announceOrderStatus(change: OrderStatusChange | null, opts?: { p
   });
 }
 
-async function refreshAndAnnounce(orderId: string) {
-  const change = await prisma.$transaction((tx) => refreshOrderStatus(tx, orderId));
-  announceOrderStatus(change);
-  return change;
-}
-
 /* ------------------------------------------------------------------------ */
 /* Creating tickets                                                         */
 /* ------------------------------------------------------------------------ */
 
-export type TicketLine = {
+type TicketLine = {
   menuItemId: number;
   qty: number;
   comment?: string | null;
@@ -159,6 +171,9 @@ export async function createStationTickets(
 ) {
   const comment = params.comment?.trim() || null;
   const ticketIds: string[] = [];
+  // One send = one moment: its kitchen, bar and hookah tickets share it, so the
+  // history shows them as one order.
+  const sentAt = new Date();
 
   for (const station of SECTION_ORDER) {
     const lines = params.lines.filter((line) => line.section === station);
@@ -185,6 +200,7 @@ export async function createStationTickets(
         station,
         isAddon: earlier > 0,
         createdById: params.staffId,
+        createdAt: sentAt,
         // Only the kitchen, and only for two dishes or more (a set with its
         // picks is one dish).
         byReadiness: station === "DISHES" && params.serveMode === "readiness" && lines.length >= 2,
@@ -264,7 +280,8 @@ const ticketSelect = {
     },
   },
   cancellations: {
-    orderBy: { createdAt: "asc" },
+    // One «Удалить» writes its lines at the same moment: the id keeps them in order.
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
     select: {
       id: true,
       name: true,
@@ -284,7 +301,8 @@ function toTicketView(ticket: TicketRow) {
     id: ticket.id,
     orderId: ticket.orderId,
     station: ticket.station,
-    status: ticket.status,
+    // READY is from before «Готово» meant served (see DONE): shown as done.
+    status: ticket.status === "READY" ? ("SERVED" as const) : ticket.status,
     isAddon: ticket.isAddon,
     createdAt: ticket.createdAt,
     acceptedAt: ticket.acceptedAt,
@@ -324,170 +342,227 @@ function toTicketView(ticket: TicketRow) {
   };
 }
 
+/** Since when a ready / cancelled ticket still counts as "just now" (see DONE_VISIBLE_MS). */
+export const doneVisibleSince = (now = Date.now()) => new Date(now - DONE_VISIBLE_MS);
+
+/**
+ * Just ready: a whole ticket, or a batch of dishes on a «по готовности» one.
+ * Also for a table already paid and closed (TAKE AWAY, paid up front): the
+ * food still has to reach the guest.
+ */
+export const justReady = (since: Date) =>
+  ({
+    OR: [
+      { status: "SERVED", servedAt: { gte: since } },
+      { byReadiness: true, status: "ACCEPTED", items: { some: { readyAt: { gte: since } } } },
+    ],
+  }) satisfies Prisma.StationTicketWhereInput;
+
+/** The stations whose ready tickets this role carries out (the manager sees them too). */
+function carriedSections(role: StaffRole) {
+  return ticketSectionsForRole(role).filter((section) => {
+    const carriers = carryRolesFor(section);
+    return carriers.includes(role) || (role === "MANAGER" && carriers.length > 0);
+  });
+}
+
+/**
+ * `readySince`: the waiter's «Готово · несите» lists what became ready from
+ * that moment on (a «по готовности» ticket: only those dishes).
+ * `served`: what old cached phones still ask for («Выданные за смену»): the
+ * finished tickets of the history.
+ */
 export async function listTickets(params: {
   venueId: number;
   shiftId: string;
   role: StaffRole;
-  view: "active" | "served";
+  view: "active" | "history" | "served";
 }) {
   const sections = ticketSectionsForRole(params.role);
   const scope = { venueId: params.venueId, shiftId: params.shiftId, station: { in: sections } };
+  const readySince = doneVisibleSince();
 
-  if (params.view === "served") {
+  // «История»: every ticket of the shift, newest first, whatever became of it.
+  if (params.view !== "active") {
     const rows = await prisma.stationTicket.findMany({
-      where: { ...scope, status: "SERVED" },
-      orderBy: { servedAt: "desc" },
-      take: SERVED_LIST_LIMIT,
+      where: params.view === "served" ? { ...scope, status: { in: DONE } } : scope,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: HISTORY_LIMIT,
       select: ticketSelect,
     });
-    return rows.map(toTicketView);
+    return { tickets: rows.map(toTicketView), readySince };
   }
 
-  // Whoever prepares tickets also sees the ones the manager just cancelled.
+  // Whoever prepares tickets also sees the ones the manager just cancelled —
+  // the ones its station was alerted about (see cancelOrderLines): still being
+  // made, or made at most DONE_VISIBLE_MS before the cancel. Food carried out
+  // long ago and only taken off the bill now is no news to the cook.
   const showCancelled = isStationRole(params.role) || params.role === "HOOKAH";
+  const carried = carriedSections(params.role);
   const rows = await prisma.stationTicket.findMany({
     where: {
       ...scope,
       OR: [
-        { status: { in: ACTIVE_STATUSES } },
-        ...(showCancelled
-          ? [{ status: "CANCELLED" as const, cancelledAt: { gte: new Date(Date.now() - CANCELLED_VISIBLE_MS) } }]
+        { status: { in: COOKING } },
+        ...(carried.length
+          ? [{ station: { in: carried }, status: "SERVED" as const, servedAt: { gte: readySince } }]
           : []),
+        ...(showCancelled ? [{ status: "CANCELLED" as const, cancelledAt: { gte: readySince } }] : []),
       ],
     },
     orderBy: { createdAt: "asc" },
     select: ticketSelect,
   });
-  return rows.map(toTicketView);
+  const shown = rows.filter(
+    (ticket) =>
+      ticket.status !== "CANCELLED" ||
+      !ticket.servedAt ||
+      !ticket.cancelledAt ||
+      ticket.cancelledAt.getTime() - ticket.servedAt.getTime() <= DONE_VISIBLE_MS
+  );
+  return { tickets: shown.map(toTicketView), readySince };
 }
 
-/** Something to carry out: a READY ticket, or dishes ready on a «по готовности» one. */
-export const toCarryOut = {
-  OR: [
-    { status: "READY" as const },
-    {
-      byReadiness: true,
-      status: "ACCEPTED" as const,
-      items: { some: { readyAt: { not: null }, servedAt: null } },
+/**
+ * New tickets for the «Заказы» badge. The kitchen and the manager: what waits
+ * for «Принять» (only the kitchen has it). The hookah master's phone: his new
+ * hookahs, until «Готово» — the number still his to make (an old cached
+ * tablet may still have taken one with «Принять»: it is not made yet either).
+ */
+export async function ticketsToAccept(venueId: number, shiftId: string, role: StaffRole) {
+  const prepare = ticketSectionsForRole(role).filter(
+    (section) => canPrepare(role, section) && (role !== "MANAGER" || needsAccept(section))
+  );
+  if (prepare.length === 0) return 0;
+  const withAccept = prepare.filter(needsAccept);
+  const withoutAccept = prepare.filter((section) => !needsAccept(section));
+  return prisma.stationTicket.count({
+    where: {
+      venueId,
+      shiftId,
+      OR: [
+        ...(withAccept.length ? [{ station: { in: withAccept }, status: "NEW" as const }] : []),
+        ...(withoutAccept.length ? [{ station: { in: withoutAccept }, status: { in: COOKING } }] : []),
+      ],
     },
-  ],
-} satisfies Prisma.StationTicketWhereInput;
-
-/** Badge numbers: tickets waiting for this role to accept / to carry out. */
-export async function ticketCountsForRole(venueId: number, shiftId: string, role: StaffRole) {
-  const sections = ticketSectionsForRole(role);
-  const prepare = sections.filter((section) => canPrepare(role, section));
-  // The manager's badge tracks what nobody has accepted; carrying out is
-  // the waiters' job and would only double the number.
-  const deliver = role === "MANAGER" ? [] : sections.filter((section) => canDeliver(role, section));
-
-  const [toAccept, toDeliver] = await Promise.all([
-    prepare.length
-      ? prisma.stationTicket.count({ where: { venueId, shiftId, station: { in: prepare }, status: "NEW" } })
-      : Promise.resolve(0),
-    deliver.length
-      ? prisma.stationTicket.count({ where: { venueId, shiftId, station: { in: deliver }, ...toCarryOut } })
-      : Promise.resolve(0),
-  ]);
-
-  return { toAccept, toDeliver };
+  });
 }
 
 /* ------------------------------------------------------------------------ */
 /* Moving tickets                                                           */
 /* ------------------------------------------------------------------------ */
 
-export type TicketAction = "accept" | "ready" | "served";
+export type TicketAction = "accept" | "ready";
 
 const FROM: Record<TicketAction, TicketStatus[]> = {
   accept: ["NEW"],
-  ready: ["NEW", "ACCEPTED"],
-  served: ["READY"],
+  ready: COOKING,
 };
 
-const TO: Record<TicketAction, TicketStatus> = {
-  accept: "ACCEPTED",
-  ready: "READY",
-  served: "SERVED",
-};
-
-const RANK: Record<TicketStatus, number> = {
-  NEW: 0,
-  ACCEPTED: 1,
-  READY: 2,
-  SERVED: 3,
-  CANCELLED: 4,
-};
-
-export async function moveTicket(params: {
+/** Who taps a station button, on which ticket. */
+type TicketActor = {
   ticketId: string;
   venueId: number;
+  /** The open shift: a ticket of a closed one (a screen not refreshed yet) is not found. */
+  shiftId: string;
   staffId: string;
   role: StaffRole;
-  action: TicketAction;
   /** The device that pressed the button: no alert about it there. */
   deviceId?: string | null;
-}) {
-  const { ticketId, venueId, staffId, role, action } = params;
+};
 
-  const ticket = await prisma.stationTicket.findUnique({
-    where: { id: ticketId },
-    select: { id: true, venueId: true, station: true, status: true, orderId: true, byReadiness: true },
+/** What a tap did: `changed` false — a double tap or a second tablet, nothing is sent twice. */
+type TapOutcome =
+  | { changed: false; status: TicketStatus }
+  | { changed: true; status: TicketStatus; change: OrderStatusChange | null };
+
+const lockedTicketSelect = {
+  id: true,
+  orderId: true,
+  station: true,
+  status: true,
+  byReadiness: true,
+  acceptedAt: true,
+} satisfies Prisma.StationTicketSelect;
+
+type LockedTicket = Prisma.StationTicketGetPayload<{ select: typeof lockedTicketSelect }>;
+
+/**
+ * The ticket read under its order's row lock. «Перенести» re-points a ticket
+ * to the other table's order while it holds the old order's lock: when the
+ * wait is over the ticket may be on another order — that one is locked too,
+ * so the status is refreshed on the order the ticket is really on.
+ */
+async function lockTicketOrder(tx: Tx, ticketId: string, orderId: string): Promise<LockedTicket> {
+  for (let round = 0; round < 3; round += 1) {
+    await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${orderId} FOR UPDATE`;
+    const ticket = await tx.stationTicket.findUnique({ where: { id: ticketId }, select: lockedTicketSelect });
+    if (!ticket) throw new HttpError(404, "TICKET_NOT_FOUND", "Заказ не найден");
+    if (ticket.orderId === orderId) return ticket;
+    orderId = ticket.orderId;
+  }
+  throw new HttpError(409, "TICKET_MOVED", "Заказ только что перенесли — обновите экран");
+}
+
+/** A station button: the ticket must be this venue's, of the open shift, and the caller's to make. */
+async function lockTicketForTap(tx: Tx, actor: TicketActor) {
+  const head = await tx.stationTicket.findUnique({
+    where: { id: actor.ticketId },
+    select: { venueId: true, shiftId: true, station: true, orderId: true },
   });
-  if (!ticket || ticket.venueId !== venueId) {
+  if (!head || head.venueId !== actor.venueId || head.shiftId !== actor.shiftId) {
     throw new HttpError(404, "TICKET_NOT_FOUND", "Заказ не найден");
   }
+  if (!canPrepare(actor.role, head.station)) throw new HttpError(403, "FORBIDDEN", "Это не ваш заказ");
+  return lockTicketOrder(tx, actor.ticketId, head.orderId);
+}
 
-  const allowed = action === "served" ? canDeliver(role, ticket.station) : canPrepare(role, ticket.station);
-  if (!allowed) throw new HttpError(403, "FORBIDDEN", "Это не ваш заказ");
-
-  // «По готовности»: «Всё готово» marks every dish still cooking; «Выдано»
-  // carries out what is ready now.
-  if (ticket.byReadiness && action === "ready") return markLinesReady(params);
-  if (ticket.byReadiness && action === "served") return serveReadyLines(params);
-
-  // «Готово» on a hookah: whoever made it carries it out — it is on the table.
-  const carriedOut = action === "ready" && ticket.station === "HOOKAH";
-  const target: TicketStatus = carriedOut ? "SERVED" : TO[action];
-
+export async function moveTicket(params: TicketActor & { action: TicketAction }) {
+  const { action, staffId } = params;
   const now = new Date();
-  const data: Prisma.StationTicketUncheckedUpdateManyInput = { status: target };
-  if (action === "accept") Object.assign(data, { acceptedAt: now, acceptedById: staffId });
-  if (action === "ready") Object.assign(data, { readyAt: now, readyById: staffId });
-  if (action === "served" || carriedOut) Object.assign(data, { servedAt: now, servedById: staffId });
+  const target: TicketStatus = action === "accept" ? "ACCEPTED" : "SERVED";
 
-  // Atomic: only the tap that actually moves the ticket wins; a double tap or
-  // a second iPad gets "already done" instead of a second notification.
-  const moved = await prisma.stationTicket.updateMany({
-    where: { id: ticket.id, status: { in: FROM[action] } },
-    data,
+  const outcome = await prisma.$transaction(async (tx) => {
+    const ticket = await lockTicketForTap(tx, params);
+
+    // «По готовности»: «Всё готово» marks every dish still cooking.
+    if (ticket.byReadiness && action === "ready") {
+      return { byDish: true as const, tap: await markLinesReadyLocked(tx, ticket, staffId, now) };
+    }
+    if (ticket.status === "CANCELLED") throw new HttpError(409, "TICKET_CANCELLED", "Заказ отменён менеджером");
+    if (!FROM[action].includes(ticket.status)) {
+      return { byDish: false as const, tap: { changed: false, status: ticket.status } satisfies TapOutcome };
+    }
+
+    // «Готово»: made and on its way to the table; straight from NEW it also
+    // counts as accepted.
+    await tx.stationTicket.update({
+      where: { id: ticket.id },
+      data:
+        action === "accept"
+          ? { status: target, acceptedAt: now, acceptedById: staffId }
+          : {
+              status: target,
+              readyAt: now,
+              readyById: staffId,
+              servedAt: now,
+              servedById: staffId,
+              ...(ticket.acceptedAt ? {} : { acceptedAt: now, acceptedById: staffId }),
+            },
+    });
+    const change = await refreshOrderStatus(tx, ticket.orderId);
+    return { byDish: false as const, tap: { changed: true, status: target, change } satisfies TapOutcome };
   });
 
-  if (moved.count === 0) {
-    const current = await prisma.stationTicket.findUnique({
-      where: { id: ticket.id },
-      select: { status: true },
-    });
-    const status = current?.status ?? ticket.status;
-    if (status === "CANCELLED") throw new HttpError(409, "TICKET_CANCELLED", "Заказ отменён менеджером");
-    if (RANK[status] >= RANK[TO[action]]) return { changed: false, status };
-    throw new HttpError(409, "TICKET_NOT_READY", "Заказ ещё не готов");
-  }
+  if (outcome.byDish) return afterLinesReady(outcome.tap, params, now);
+  const { tap } = outcome;
+  if (!tap.changed) return { changed: false, status: tap.status };
 
-  // «Готово» straight from NEW also counts as accepted.
+  announceOrderStatus(tap.change);
+  emitStaffEvent(params.venueId, { kind: "DATA_CHANGED" });
+
   if (action === "ready") {
-    await prisma.stationTicket.updateMany({
-      where: { id: ticket.id, acceptedAt: null },
-      data: { acceptedAt: now, acceptedById: staffId },
-    });
-  }
-
-  await refreshAndAnnounce(ticket.orderId);
-  emitStaffEvent(venueId, { kind: "DATA_CHANGED" });
-
-  // Someone has to carry it out — except a hookah, already on the table.
-  if (target === "READY") {
-    void notifyTicketReady(ticket.id, { exceptDevice: params.deviceId }).catch((e) =>
+    void notifyTicketReady(params.ticketId, { exceptDevice: params.deviceId }).catch((e) =>
       console.warn("push notifyTicketReady failed", e)
     );
   }
@@ -499,159 +574,290 @@ export async function moveTicket(params: {
 /* «По готовности»: dish by dish                                            */
 /* ------------------------------------------------------------------------ */
 
-type LineActionParams = {
-  ticketId: string;
-  venueId: number;
-  staffId: string;
-  role: StaffRole;
-  deviceId?: string | null;
-  /** The dishes to mark; none given — every dish still cooking («Всё готово»). */
-  itemIds?: string[];
-};
-
-async function readinessTicketOrThrow(ticketId: string, venueId: number) {
-  const ticket = await prisma.stationTicket.findUnique({
-    where: { id: ticketId },
-    select: { id: true, venueId: true, station: true, status: true, orderId: true, byReadiness: true },
-  });
-  if (!ticket || ticket.venueId !== venueId) throw new HttpError(404, "TICKET_NOT_FOUND", "Заказ не найден");
-  return ticket;
-}
-
 /**
- * After dishes were marked, carried out, cancelled or moved: a «по готовности»
- * ticket whose every dish is ready becomes READY, every dish carried out — SERVED.
+ * After dishes were marked, cancelled or moved: a «по готовности» ticket whose
+ * every dish is ready is done — on its way to the table (SERVED). Done at the
+ * moment its last dish was ready: a cancel or a move that only finishes the
+ * paperwork does not make long-carried food look just made. True: finished now.
  */
 export async function settleReadinessTicket(tx: Tx, ticketId: string, staffId: string) {
   const ticket = await tx.stationTicket.findUnique({
     where: { id: ticketId },
-    select: { byReadiness: true, status: true, readyAt: true, acceptedAt: true },
+    select: { byReadiness: true, status: true, acceptedAt: true },
   });
-  if (!ticket?.byReadiness || ticket.status === "SERVED" || ticket.status === "CANCELLED") return;
-  const items = await tx.orderItem.findMany({ where: { ticketId }, select: { readyAt: true, servedAt: true } });
-  if (items.length === 0) return;
-  const now = new Date();
-  if (items.every((item) => item.servedAt)) {
-    await tx.stationTicket.updateMany({
-      where: { id: ticketId, status: { in: ["NEW", "ACCEPTED", "READY"] } },
-      data: {
-        status: "SERVED",
-        servedAt: now,
-        servedById: staffId,
-        ...(ticket.readyAt ? {} : { readyAt: now, readyById: staffId }),
-        ...(ticket.acceptedAt ? {} : { acceptedAt: now, acceptedById: staffId }),
-      },
-    });
-  } else if (items.every((item) => item.readyAt) && ticket.status !== "READY") {
-    await tx.stationTicket.updateMany({
-      where: { id: ticketId, status: { in: ["NEW", "ACCEPTED"] } },
-      data: {
-        status: "READY",
-        readyAt: now,
-        readyById: staffId,
-        ...(ticket.acceptedAt ? {} : { acceptedAt: now, acceptedById: staffId }),
-      },
-    });
-  }
+  if (!ticket?.byReadiness || !COOKING.includes(ticket.status)) return false;
+  const items = await tx.orderItem.findMany({ where: { ticketId }, select: { readyAt: true } });
+  if (items.length === 0 || items.some((item) => !item.readyAt)) return false;
+  const doneAt = new Date(Math.max(...items.map((item) => item.readyAt!.getTime())));
+  const settled = await tx.stationTicket.updateMany({
+    where: { id: ticketId, status: { in: COOKING } },
+    data: {
+      status: "SERVED",
+      readyAt: doneAt,
+      readyById: staffId,
+      servedAt: doneAt,
+      servedById: staffId,
+      ...(ticket.acceptedAt ? {} : { acceptedAt: doneAt, acceptedById: staffId }),
+    },
+  });
+  return settled.count > 0;
 }
 
-/** Kitchen: «Готово» on one dish (or «Всё готово»). The waiters hear what is ready. */
-export async function markLinesReady(params: LineActionParams) {
-  const ticket = await readinessTicketOrThrow(params.ticketId, params.venueId);
-  if (!canPrepare(params.role, ticket.station)) throw new HttpError(403, "FORBIDDEN", "Это не ваш заказ");
+/**
+ * Marks dishes of a «по готовности» ticket ready; none given — every dish
+ * still cooking («Всё готово»). Runs under the order's lock: two dishes marked
+ * at the same moment run one after the other and the second sees the first,
+ * so the ticket is finished exactly once — never left hanging.
+ */
+async function markLinesReadyLocked(
+  tx: Tx,
+  ticket: LockedTicket,
+  staffId: string,
+  now: Date,
+  itemIds?: string[]
+): Promise<TapOutcome> {
   if (!ticket.byReadiness) throw new HttpError(409, "NOT_BY_READINESS", "Этот заказ отдаётся целиком");
   if (ticket.status === "CANCELLED") throw new HttpError(409, "TICKET_CANCELLED", "Заказ отменён менеджером");
-  if (ticket.status === "READY" || ticket.status === "SERVED") return { changed: false, status: ticket.status };
+  if (!COOKING.includes(ticket.status)) return { changed: false, status: ticket.status };
 
-  const now = new Date();
-  const result = await prisma.$transaction(async (tx) => {
-    // A sushi set is one dish: its picks are ready with it (a pick stands for
-    // its whole set).
-    let chosen: Prisma.OrderItemWhereInput = {};
-    if (params.itemIds) {
-      const rows = await tx.orderItem.findMany({
-        where: { ticketId: ticket.id, id: { in: params.itemIds } },
-        select: { id: true, parentItemId: true },
-      });
-      const heads = Array.from(new Set(rows.map((row) => row.parentItemId ?? row.id)));
-      chosen = { OR: [{ id: { in: heads } }, { parentItemId: { in: heads } }] };
-    }
-    // Atomic: a double tap or a second tablet marks nothing twice.
-    const marked = await tx.orderItem.updateMany({
-      where: { ticketId: ticket.id, readyAt: null, ...chosen },
-      data: { readyAt: now },
+  // A sushi set is one dish: its picks are ready with it (a pick stands for
+  // its whole set).
+  let chosen: Prisma.OrderItemWhereInput = {};
+  if (itemIds) {
+    const rows = await tx.orderItem.findMany({
+      where: { ticketId: ticket.id, id: { in: itemIds } },
+      select: { id: true, parentItemId: true },
     });
-    if (marked.count === 0) return null;
-    // A dish marked on a new ticket also takes it.
-    await tx.stationTicket.updateMany({
-      where: { id: ticket.id, status: "NEW" },
-      data: { status: "ACCEPTED", acceptedAt: now, acceptedById: params.staffId },
-    });
-    await settleReadinessTicket(tx, ticket.id, params.staffId);
-    const change = await refreshOrderStatus(tx, ticket.orderId);
-    const after = await tx.stationTicket.findUnique({ where: { id: ticket.id }, select: { status: true } });
-    return { change, status: after?.status ?? ticket.status };
-  });
-
-  if (!result) {
-    const current = await prisma.stationTicket.findUnique({ where: { id: ticket.id }, select: { status: true } });
-    return { changed: false, status: current?.status ?? ticket.status };
+    const heads = Array.from(new Set(rows.map((row) => row.parentItemId ?? row.id)));
+    chosen = { OR: [{ id: { in: heads } }, { parentItemId: { in: heads } }] };
   }
-
-  announceOrderStatus(result.change);
-  emitStaffEvent(params.venueId, { kind: "DATA_CHANGED" });
-  void notifyLinesReady(ticket.id, now, { exceptDevice: params.deviceId }).catch((e) =>
-    console.warn("push notifyLinesReady failed", e)
-  );
-  return { changed: true, status: result.status };
+  // Ready is on its way: nobody marks «Выдано».
+  const marked = await tx.orderItem.updateMany({
+    where: { ticketId: ticket.id, readyAt: null, ...chosen },
+    data: { readyAt: now, servedAt: now },
+  });
+  // A dish marked on a new ticket also takes it.
+  if (marked.count > 0 && ticket.status === "NEW") {
+    await tx.stationTicket.update({
+      where: { id: ticket.id },
+      data: { status: "ACCEPTED", acceptedAt: now, acceptedById: staffId },
+    });
+  }
+  // Even with nothing new marked: «Всё готово» on a ticket whose every dish
+  // is already ready finishes it.
+  const finished = await settleReadinessTicket(tx, ticket.id, staffId);
+  if (marked.count === 0 && !finished) return { changed: false, status: ticket.status };
+  const change = await refreshOrderStatus(tx, ticket.orderId);
+  return { changed: true, status: finished ? "SERVED" : "ACCEPTED", change };
 }
 
-/** Waiter: «Выдано» — what is ready now is carried out; the rest keeps cooking. */
-async function serveReadyLines(params: LineActionParams) {
-  const ticket = await readinessTicketOrThrow(params.ticketId, params.venueId);
-  if (!canDeliver(params.role, ticket.station)) throw new HttpError(403, "FORBIDDEN", "Это не ваш заказ");
-  if (ticket.status === "CANCELLED") throw new HttpError(409, "TICKET_CANCELLED", "Заказ отменён менеджером");
-  if (ticket.status === "SERVED") return { changed: false, status: ticket.status };
+/** The waiters hear what is ready (one tap = one alert). */
+function afterLinesReady(tap: TapOutcome, actor: TicketActor, now: Date) {
+  if (!tap.changed) return { changed: false, status: tap.status };
+  announceOrderStatus(tap.change);
+  emitStaffEvent(actor.venueId, { kind: "DATA_CHANGED" });
+  void notifyLinesReady(actor.ticketId, now, { exceptDevice: actor.deviceId }).catch((e) =>
+    console.warn("push notifyLinesReady failed", e)
+  );
+  return { changed: true, status: tap.status };
+}
 
+/** Kitchen: «Готово» on one dish (or «Всё готово»). */
+export async function markLinesReady(params: TicketActor & { itemIds?: string[] }) {
   const now = new Date();
-  const result = await prisma.$transaction(async (tx) => {
-    const served = await tx.orderItem.updateMany({
-      where: { ticketId: ticket.id, readyAt: { not: null }, servedAt: null },
-      data: { servedAt: now },
-    });
-    if (served.count === 0) return null;
-    await settleReadinessTicket(tx, ticket.id, params.staffId);
-    const change = await refreshOrderStatus(tx, ticket.orderId);
-    const after = await tx.stationTicket.findUnique({ where: { id: ticket.id }, select: { status: true } });
-    return { change, status: after?.status ?? ticket.status };
-  });
-
-  if (!result) {
-    const current = await prisma.stationTicket.findUnique({ where: { id: ticket.id }, select: { status: true } });
-    const status = current?.status ?? ticket.status;
-    if (status === "SERVED") return { changed: false, status };
-    throw new HttpError(409, "TICKET_NOT_READY", "Пока нечего выдавать — ни одно блюдо не готово");
-  }
-
-  announceOrderStatus(result.change);
-  emitStaffEvent(params.venueId, { kind: "DATA_CHANGED" });
-  return { changed: true, status: result.status };
+  const tap = await prisma.$transaction(async (tx) =>
+    markLinesReadyLocked(tx, await lockTicketForTap(tx, params), params.staffId, now, params.itemIds)
+  );
+  return afterLinesReady(tap, params, now);
 }
 
 /* ------------------------------------------------------------------------ */
 /* Cancelling lines (manager only)                                          */
 /* ------------------------------------------------------------------------ */
 
-export async function cancelOrderLine(params: {
-  venueId: number;
-  shiftId: string;
-  staffId: string;
-  role: StaffRole;
+/** What is already paid at the table this shift, and what is on a bill waiting for payment. */
+export async function billedAtTable(db: Tx, tableId: number, shiftId: string) {
+  const payments = await db.paymentRequest.findMany({
+    where: { tableId, status: { in: ["CONFIRMED", "PENDING"] }, session: { shiftId } },
+    select: { status: true, itemsJson: true, confirmation: { select: { itemsJson: true } } },
+  });
+  const paid = paidQtyByOrderItemId(payments);
+  const onPendingBill = new Set(
+    payments
+      .filter((payment) => payment.status === "PENDING")
+      .flatMap((payment) => parsePaymentItemsJson(payment.itemsJson).map((line) => line.orderItemId))
+  );
+  return { paid, onPendingBill };
+}
+
+type CancelCtx = { venueId: number; shiftId: string; staffId: string; role: StaffRole; deviceId?: string | null };
+
+/**
+ * Takes lines (or part of them; no qty — the whole line) off one table's
+ * orders: all of them or none. Under the locks every bill writer takes (the
+ * table, then its orders), so a bill confirmed or issued a moment ago is seen:
+ * never a line the guest has already paid for, or one on a bill being paid
+ * right now (the bill holds a snapshot of it). The guests hear it once per
+ * order, each station once per ticket.
+ */
+export async function cancelOrderLines(
+  ctx: CancelCtx,
+  tableId: number,
+  lines: Array<{ orderId: string; orderItemId: string; qty?: number }>,
+  reason?: string | null
+) {
+  if (!canCancelItems(ctx.role)) {
+    throw new HttpError(403, "FORBIDDEN", "Отменить позицию может только менеджер");
+  }
+  const note = reason?.trim() || null;
+  // Sorted: two cancels on the same orders can't deadlock each other.
+  const orderIds = Array.from(new Set(lines.map((line) => line.orderId))).sort();
+
+  const result = await prisma.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Table" WHERE id = ${tableId} FOR NO KEY UPDATE`;
+      for (const orderId of orderIds) await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${orderId} FOR UPDATE`;
+
+      // Read under the locks: what is cut is exactly what is there now, and
+      // what the station / the waiter hold in hand is decided from it too.
+      const rows = await tx.orderItem.findMany({
+        where: { id: { in: lines.map((line) => line.orderItemId) } },
+        select: {
+          id: true,
+          orderId: true,
+          qty: true,
+          comment: true,
+          priceCzk: true,
+          menuItemId: true,
+          ticketId: true,
+          readyAt: true,
+          menuItem: { select: { name: true, nameCs: true, description: true } },
+          order: { select: { tableId: true } },
+          ticket: { select: { status: true, servedAt: true } },
+        },
+      });
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      const billed = await billedAtTable(tx, tableId, ctx.shiftId);
+
+      const cut = lines.map((line) => {
+        const item = byId.get(line.orderItemId);
+        // Still the same line of the same table (not moved away or removed meanwhile).
+        if (!item || item.orderId !== line.orderId || item.order.tableId !== tableId) {
+          throw new HttpError(404, "ITEM_NOT_FOUND", "Позиция изменилась — обновите стол");
+        }
+        if ((billed.paid.get(item.id) ?? 0) > 0) {
+          throw new HttpError(409, "ITEM_ALREADY_PAID", "Позиция уже оплачена");
+        }
+        if (billed.onPendingBill.has(item.id)) {
+          throw new HttpError(409, "ITEM_ON_PENDING_BILL", "Позиция в выставленном счёте — сначала отмените счёт");
+        }
+        return { item, qty: Math.min(Math.max(1, line.qty ?? item.qty), item.qty) };
+      });
+
+      await tx.orderItemCancellation.createMany({
+        data: cut.map(({ item, qty }) => ({
+          venueId: ctx.venueId,
+          tableId,
+          orderId: item.orderId,
+          ticketId: item.ticketId,
+          menuItemId: item.menuItemId,
+          name: item.menuItem.name,
+          qty,
+          priceCzk: item.priceCzk,
+          comment: item.comment,
+          reason: note,
+          cancelledById: ctx.staffId,
+        })),
+      });
+
+      const whole = cut.filter(({ item, qty }) => qty >= item.qty).map(({ item }) => item.id);
+      if (whole.length) {
+        // A sushi set goes with the sushi picked for it.
+        await tx.orderItem.deleteMany({ where: { parentItemId: { in: whole } } });
+        await tx.orderItem.deleteMany({ where: { id: { in: whole } } });
+      }
+      for (const { item, qty } of cut) {
+        if (qty < item.qty) await tx.orderItem.update({ where: { id: item.id }, data: { qty: item.qty - qty } });
+      }
+
+      // A ticket left without lines is cancelled; on a «по готовности» one
+      // the dish taken off may have been the last one cooking.
+      const cancelledAt = new Date();
+      const emptied = new Set<string>();
+      const ticketIds = new Set(cut.flatMap(({ item }) => (item.ticketId ? [item.ticketId] : [])));
+      for (const ticketId of ticketIds) {
+        const left = await tx.orderItem.count({ where: { ticketId } });
+        if (left > 0) {
+          await settleReadinessTicket(tx, ticketId, ctx.staffId);
+          continue;
+        }
+        const closed = await tx.stationTicket.updateMany({
+          where: { id: ticketId, status: { not: "CANCELLED" } },
+          data: { status: "CANCELLED", cancelledAt },
+        });
+        if (closed.count > 0) emptied.add(ticketId);
+      }
+
+      const changes: OrderStatusChange[] = [];
+      for (const orderId of orderIds) {
+        const change = await refreshOrderStatus(tx, orderId);
+        if (change) changes.push(change);
+      }
+      return { cut, emptied, changes };
+    },
+    { timeout: 15000, maxWait: 5000 }
+  );
+
+  const cancelledOrders = new Set(
+    result.changes.filter((change) => change.after === "CANCELLED").map((change) => change.orderId)
+  );
+
+  emitGuestEvent(tableId, "order-item-cancelled");
+  // The cancellation push below already tells the guests about a cancelled
+  // order; any other status change (e.g. the rest is served → "you can pay")
+  // is announced as usual.
+  for (const change of result.changes) announceOrderStatus(change, { push: !cancelledOrders.has(change.orderId) });
+  emitStaffEvent(ctx.venueId, { kind: "DATA_CHANGED" });
+
+  for (const orderId of orderIds) {
+    const count = result.cut.filter(({ item }) => item.orderId === orderId).length;
+    void notifyGuestsOrderItemCancelled(orderId, cancelledOrders.has(orderId), count).catch((e) => {
+      console.warn("guest push notifyGuestsOrderItemCancelled failed", e);
+    });
+  }
+
+  // Whoever still has it in hand hears about it: the station while it is
+  // being made, the waiter too while it was just made and may be on its way
+  // (a whole ticket just finished, or a dish of a «по готовности» one).
+  const justMade = (at: Date | null | undefined) => !!at && at >= doneVisibleSince();
+  const byTicket = new Map<string, typeof result.cut>();
+  for (const line of result.cut) {
+    if (line.item.ticketId) byTicket.set(line.item.ticketId, [...(byTicket.get(line.item.ticketId) ?? []), line]);
+  }
+  for (const [ticketId, cut] of byTicket) {
+    const before = cut[0].item.ticket;
+    if (!before) continue;
+    const onPass = (before.status === "SERVED" && justMade(before.servedAt)) || cut.some(({ item }) => justMade(item.readyAt));
+    if (!COOKING.includes(before.status) && !onPass) continue;
+    void notifyTicketCancelled({
+      ticketId,
+      onPass,
+      lines: cut.map(({ item, qty }) => ({ qty, menuItem: item.menuItem })),
+      reason: note,
+      wholeTicket: result.emptied.has(ticketId),
+      exceptDevice: ctx.deviceId,
+    }).catch((e) => console.warn("push notifyTicketCancelled failed", e));
+  }
+
+  return { cut: result.cut, cancelledOrders };
+}
+
+/** One line (or part of it) off an order — the manager's «Отменить» on a ticket. */
+export async function cancelOrderLine(params: CancelCtx & {
   orderId: string;
   orderItemId: string;
   qty?: number;
   reason?: string | null;
-  deviceId?: string | null;
 }) {
   if (!canCancelItems(params.role)) {
     throw new HttpError(403, "FORBIDDEN", "Отменить позицию может только менеджер");
@@ -662,21 +868,14 @@ export async function cancelOrderLine(params: {
     select: {
       id: true,
       orderId: true,
-      qty: true,
-      comment: true,
-      priceCzk: true,
-      menuItemId: true,
-      ticketId: true,
       parentItemId: true,
-      menuItem: { select: { name: true, nameCs: true } },
-      ticket: { select: { status: true } },
       order: {
         select: { status: true, tableId: true, table: { select: { venueId: true } }, session: { select: { shiftId: true } } },
       },
     },
   });
 
-  // Only a line of this shift: the paid / on-a-bill checks below are scoped to it.
+  // Only a line of this shift: the paid / on-a-bill checks are scoped to it.
   if (
     !item ||
     item.orderId !== params.orderId ||
@@ -692,107 +891,13 @@ export async function cancelOrderLine(params: {
     throw new HttpError(409, "ORDER_CANCELLED", "Заказ уже отменён");
   }
 
-  // Never take back something the guest has already paid for — or something
-  // on a bill that is being paid right now (the bill holds a snapshot of it).
-  const payments = await prisma.paymentRequest.findMany({
-    where: {
-      tableId: item.order.tableId,
-      status: { in: ["CONFIRMED", "PENDING"] },
-      session: { shiftId: params.shiftId },
-    },
-    select: { status: true, itemsJson: true, confirmation: { select: { itemsJson: true } } },
-  });
-  if ((paidQtyByOrderItemId(payments).get(item.id) ?? 0) > 0) {
-    throw new HttpError(409, "ITEM_ALREADY_PAID", "Позиция уже оплачена");
-  }
-  const onPendingBill = payments
-    .filter((payment) => payment.status === "PENDING")
-    .some((payment) => parsePaymentItemsJson(payment.itemsJson).some((line) => line.orderItemId === item.id));
-  if (onPendingBill) {
-    throw new HttpError(409, "ITEM_ON_PENDING_BILL", "Позиция в выставленном счёте — сначала отмените счёт");
-  }
-
-  const reason = params.reason?.trim() || null;
-
-  const result = await prisma.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${params.orderId} FOR UPDATE`;
-
-    const fresh = await tx.orderItem.findUnique({ where: { id: item.id }, select: { qty: true } });
-    if (!fresh) throw new HttpError(404, "ITEM_NOT_FOUND", "Позиция не найдена");
-
-    const qty = Math.min(Math.max(1, params.qty ?? fresh.qty), fresh.qty);
-
-    await tx.orderItemCancellation.create({
-      data: {
-        venueId: params.venueId,
-        tableId: item.order.tableId,
-        orderId: params.orderId,
-        ticketId: item.ticketId,
-        menuItemId: item.menuItemId,
-        name: item.menuItem.name,
-        qty,
-        priceCzk: item.priceCzk,
-        comment: item.comment,
-        reason,
-        cancelledById: params.staffId,
-      },
-    });
-
-    if (qty >= fresh.qty) {
-      // A sushi set goes with the sushi picked for it.
-      await tx.orderItem.deleteMany({ where: { parentItemId: item.id } });
-      await tx.orderItem.delete({ where: { id: item.id } });
-    } else {
-      await tx.orderItem.update({ where: { id: item.id }, data: { qty: fresh.qty - qty } });
-    }
-
-    let wholeTicket = false;
-    if (item.ticketId) {
-      const left = await tx.orderItem.count({ where: { ticketId: item.ticketId } });
-      if (left === 0) {
-        const closed = await tx.stationTicket.updateMany({
-          where: { id: item.ticketId, status: { not: "CANCELLED" } },
-          data: { status: "CANCELLED", cancelledAt: new Date() },
-        });
-        wholeTicket = closed.count > 0;
-      }
-    }
-
-    // «По готовности»: the dish taken off may have been the last one cooking.
-    if (item.ticketId && !wholeTicket) await settleReadinessTicket(tx, item.ticketId, params.staffId);
-
-    const change = await refreshOrderStatus(tx, params.orderId);
-    return { qty, wholeTicket, change };
-  });
-
-  const orderCancelled = result.change?.after === "CANCELLED";
-
-  emitGuestEvent(item.order.tableId, "order-item-cancelled");
-  // The cancellation push below already tells the guests about a cancelled
-  // order; any other status change (e.g. the rest is served → "you can pay")
-  // is announced as usual.
-  announceOrderStatus(result.change, { push: !orderCancelled });
-  emitStaffEvent(params.venueId, { kind: "DATA_CHANGED" });
-
-  void notifyGuestsOrderItemCancelled(params.orderId, orderCancelled).catch((e) => {
-    console.warn("guest push notifyGuestsOrderItemCancelled failed", e);
-  });
-
-  // The station only needs to hear about it while the ticket is still theirs
-  // (or on its way to the table).
-  if (item.ticketId && item.ticket && item.ticket.status !== "SERVED" && item.ticket.status !== "CANCELLED") {
-    void notifyTicketCancelled({
-      ticketId: item.ticketId,
-      statusBefore: item.ticket.status,
-      line: `${item.menuItem.name} ×${result.qty}`,
-      lineCs: `${item.menuItem.nameCs || item.menuItem.name} ×${result.qty}`,
-      reason,
-      wholeTicket: result.wholeTicket,
-      exceptDevice: params.deviceId,
-    }).catch((e) => console.warn("push notifyTicketCancelled failed", e));
-  }
-
-  return { orderCancelled, cancelledQty: result.qty };
+  const { cut, cancelledOrders } = await cancelOrderLines(
+    params,
+    item.order.tableId,
+    [{ orderId: params.orderId, orderItemId: item.id, qty: params.qty }],
+    params.reason
+  );
+  return { orderCancelled: cancelledOrders.has(params.orderId), cancelledQty: cut[0].qty };
 }
 
 /* ------------------------------------------------------------------------ */
@@ -805,24 +910,11 @@ export const ETA_MINUTES = [10, 15, 20, 25, 30, 35, 40] as const;
 /**
  * In a rush the station says when the order will be ready; the waiter sees the
  * same countdown and can tell the guest. `null` clears it. Saying a time on a
- * new order also takes it (the reminders stop). Silent: no alert anywhere,
- * the screens just refresh.
+ * new kitchen order also takes it (the reminders stop); the bar and the
+ * hookahs have no «Принять», their ticket stays new until «Готово». Silent:
+ * no alert anywhere, the screens just refresh.
  */
-export async function setTicketEta(params: {
-  ticketId: string;
-  venueId: number;
-  staffId: string;
-  role: StaffRole;
-  minutes: number | null;
-}) {
-  const ticket = await prisma.stationTicket.findUnique({
-    where: { id: params.ticketId },
-    select: { id: true, venueId: true, station: true, status: true, orderId: true },
-  });
-  if (!ticket || ticket.venueId !== params.venueId) {
-    throw new HttpError(404, "TICKET_NOT_FOUND", "Заказ не найден");
-  }
-  if (!canPrepare(params.role, ticket.station)) throw new HttpError(403, "FORBIDDEN", "Это не ваш заказ");
+export async function setTicketEta(params: TicketActor & { minutes: number | null }) {
   if (params.minutes !== null && !(ETA_MINUTES as readonly number[]).includes(params.minutes)) {
     throw new HttpError(400, "INVALID_INPUT", "Время: от 10 до 40 минут");
   }
@@ -833,23 +925,21 @@ export async function setTicketEta(params: {
       ? { etaAt: null, etaMinutes: null }
       : { etaAt: new Date(now.getTime() + params.minutes * 60_000), etaMinutes: params.minutes };
 
-  // Only while it is being made; a new order is taken at the same moment.
-  const updated = await prisma.stationTicket.updateMany({
-    where: { id: ticket.id, status: { in: ["NEW", "ACCEPTED"] } },
-    data: eta,
-  });
-  if (updated.count === 0) throw new HttpError(409, "TICKET_NOT_ACTIVE", "Заказ уже готов или отменён");
-
-  let accepted = false;
-  if (params.minutes !== null) {
-    const took = await prisma.stationTicket.updateMany({
-      where: { id: ticket.id, status: "NEW" },
-      data: { status: "ACCEPTED", acceptedAt: now, acceptedById: params.staffId },
+  const { accepted, change } = await prisma.$transaction(async (tx) => {
+    const ticket = await lockTicketForTap(tx, params);
+    // Only while it is being made.
+    if (!COOKING.includes(ticket.status)) {
+      throw new HttpError(409, "TICKET_NOT_ACTIVE", "Заказ уже готов или отменён");
+    }
+    const takes = params.minutes !== null && ticket.status === "NEW" && needsAccept(ticket.station);
+    await tx.stationTicket.update({
+      where: { id: ticket.id },
+      data: { ...eta, ...(takes ? { status: "ACCEPTED" as const, acceptedAt: now, acceptedById: params.staffId } : {}) },
     });
-    accepted = took.count === 1;
-  }
+    return { accepted: takes, change: takes ? await refreshOrderStatus(tx, ticket.orderId) : null };
+  });
 
-  if (accepted) await refreshAndAnnounce(ticket.orderId);
+  announceOrderStatus(change);
   emitStaffEvent(params.venueId, { kind: "DATA_CHANGED" });
 
   return { etaAt: eta.etaAt, etaMinutes: eta.etaMinutes, accepted };
@@ -979,12 +1069,14 @@ export async function notifyTicketsCreated(ticketIds: string[], opts?: { exceptD
   await Promise.all(alerts.map(pushAlert));
 }
 
+/** «Готово»: whoever carries it out hears what to take to which table. */
 async function notifyTicketReady(ticketId: string, opts?: { exceptDevice?: string | null }) {
   const ticket = await loadTicketForAlert(ticketId);
-  if (!ticket || ticket.status !== "READY") return;
+  const roles = ticket ? carryRolesFor(ticket.station) : [];
+  if (!ticket || ticket.status !== "SERVED" || roles.length === 0) return;
 
   const tableCode = toPublicTable(ticket.table).code;
-  await alertRoles(ticket.venueId, deliverRolesFor(ticket.station), {
+  await alertRoles(ticket.venueId, roles, {
     kind: "TICKET_READY",
     title: `${READY_TITLE[ticket.station]} · Стол ${tableCode}`,
     body: linesSummary(ticket.items),
@@ -1005,7 +1097,8 @@ async function notifyTicketReady(ticketId: string, opts?: { exceptDevice?: strin
  */
 async function notifyLinesReady(ticketId: string, readyAt: Date, opts?: { exceptDevice?: string | null }) {
   const ticket = await loadTicketForAlert(ticketId);
-  if (!ticket || ticket.status === "CANCELLED" || ticket.status === "SERVED") return;
+  const roles = ticket ? carryRolesFor(ticket.station) : [];
+  if (!ticket || ticket.status === "CANCELLED" || roles.length === 0) return;
 
   const now = ticket.items.filter((item) => item.readyAt && item.readyAt.getTime() === readyAt.getTime());
   if (now.length === 0) return;
@@ -1014,7 +1107,7 @@ async function notifyLinesReady(ticketId: string, readyAt: Date, opts?: { except
   const ready = dishes.filter((item) => item.readyAt).length;
   const total = dishes.length;
   const tableCode = toPublicTable(ticket.table).code;
-  await alertRoles(ticket.venueId, deliverRolesFor(ticket.station), {
+  await alertRoles(ticket.venueId, roles, {
     kind: "TICKET_READY",
     title: ready >= total ? `${READY_TITLE[ticket.station]} · Стол ${tableCode}` : `Готово ${ready} из ${total} · Стол ${tableCode}`,
     body: linesSummary(now),
@@ -1033,24 +1126,26 @@ export const readyTag = (ticketId: string, readyAt: Date) => `ticket_ready:${tic
 
 async function notifyTicketCancelled(params: {
   ticketId: string;
-  statusBefore: TicketStatus;
-  line: string;
+  /** It was just made: the waiter may be carrying it out right now. */
+  onPass: boolean;
+  /** What was taken off this ticket (one «Удалить» = one alert). */
+  lines: Array<{ qty: number; menuItem: { name: string; nameCs: string | null; description: string | null } }>;
   reason: string | null;
   wholeTicket: boolean;
   exceptDevice?: string | null;
-  lineCs?: string;
 }) {
   const ticket = await loadTicketForAlert(params.ticketId);
   if (!ticket) return;
 
-  const roles = [...prepareRolesFor(ticket.station)];
-  if (params.statusBefore === "READY") roles.push(...deliverRolesFor(ticket.station));
+  const roles = [...prepareRolesFor(ticket.station), ...(params.onPass ? carryRolesFor(ticket.station) : [])];
+  const withReason = (text: string) => (params.reason ? `${text} · ${params.reason}` : text);
 
   const tableCode = toPublicTable(ticket.table).code;
+  const what = params.wholeTicket ? "Заказ отменён" : params.lines.length > 1 ? "Отмена позиций" : "Отмена позиции";
   await alertRoles(ticket.venueId, roles, {
     kind: "TICKET_CANCELLED",
-    title: `${params.wholeTicket ? "Заказ отменён" : "Отмена позиции"} · Стол ${tableCode}`,
-    body: params.reason ? `${params.line} · ${params.reason}` : params.line,
+    title: `${what} · Стол ${tableCode}`,
+    body: withReason(linesSummary(params.lines)),
     tag: `ticket_cancel:${ticket.id}:${Date.now()}`,
     ts: Date.now(),
     tableCode,
@@ -1058,9 +1153,7 @@ async function notifyTicketCancelled(params: {
     venueId: ticket.venueId,
     venueSlug: publicVenueSlug(ticket.venue.slug),
     vibrate: [600, 200, 600],
-  }, params.exceptDevice, czechForStation(ticket.station) && params.lineCs
-    ? (params.reason ? `${params.lineCs} · ${params.reason}` : params.lineCs)
-    : undefined);
+  }, params.exceptDevice, czechForStation(ticket.station) ? withReason(linesSummary(params.lines, 140, true)) : undefined);
 }
 
 async function notifyTicketReminder(ticketId: string) {
@@ -1088,19 +1181,26 @@ async function notifyTicketReminder(ticketId: string) {
 /* "Not accepted" reminders                                                 */
 /* ------------------------------------------------------------------------ */
 
+// A ticket forgotten at closing, with the shift left open overnight, stops
+// chiming after this many rounds (about half an hour).
+const REMINDER_MAX_ROUNDS = 15;
+
 /**
  * Like a seatbelt chime: a ticket nobody accepted re-alerts its station and
  * the manager every TICKET_REMINDER_MINUTES until someone taps «Принять».
- * Only tickets of an open shift are reminded. Each round is claimed with an
+ * Only the stations with that step (the kitchen) and only tickets of an open
+ * shift are reminded. Each round is claimed with an
  * atomic update, so even two server instances never send it twice.
  */
-export async function runTicketReminders(now = new Date()) {
+async function runTicketReminders(now = new Date()) {
   const cutoff = new Date(now.getTime() - env.TICKET_REMINDER_MINUTES * 60_000);
 
   const due = await prisma.stationTicket.findMany({
     where: {
       status: "NEW",
+      station: { in: ACCEPT_SECTIONS },
       shift: { status: "OPEN" },
+      reminderCount: { lt: REMINDER_MAX_ROUNDS },
       OR: [{ lastRemindedAt: null, createdAt: { lte: cutoff } }, { lastRemindedAt: { lte: cutoff } }],
     },
     orderBy: { createdAt: "asc" },
@@ -1117,7 +1217,7 @@ export async function runTicketReminders(now = new Date()) {
     if (claimed.count === 1) claimedIds.push(ticket.id);
   }
 
-  // In parallel: the bar's reminder never waits for the kitchen's pushes.
+  // In parallel: one ticket's slow pushes never hold back another's reminder.
   await Promise.all(
     claimedIds.map((ticketId) =>
       notifyTicketReminder(ticketId).catch((e) => {
@@ -1125,19 +1225,29 @@ export async function runTicketReminders(now = new Date()) {
       })
     )
   );
-
-  return due.length;
 }
 
+/*
+ * The loop runs only while a shift is open: every round is a database query,
+ * and a query every few seconds around the clock would keep the (paid)
+ * database awake all night. It starts when a shift opens (or at boot, if one
+ * is open) and stops when the last open shift closes.
+ */
 let reminderTimer: NodeJS.Timeout | null = null;
 let reminderRunning = false;
+// Bumped on every start and stop: a decision made on an older read of the
+// shifts never undoes a newer one (a shift opened while a close was checked).
+let reminderEpoch = 0;
 
-export function startTicketReminders() {
+// Often enough that a reminder is at most a quarter of its interval late
+// (2 min → every 30 s, so it still comes before the station's own fallback
+// reminder at 165 s).
+const REMINDER_TICK_MS = Math.min(30_000, Math.max(1_000, (env.TICKET_REMINDER_MINUTES * 60_000) / 4));
+
+/** A shift opened: the reminders run. No database read. */
+export function wakeTicketReminders() {
+  reminderEpoch += 1;
   if (reminderTimer) return;
-
-  // Check often enough that a reminder is never late by more than a fraction
-  // of its interval (2 min → every 15 s).
-  const tickMs = Math.min(15_000, Math.max(1_000, (env.TICKET_REMINDER_MINUTES * 60_000) / 6));
 
   reminderTimer = setInterval(() => {
     if (reminderRunning) return;
@@ -1147,7 +1257,32 @@ export function startTicketReminders() {
       .finally(() => {
         reminderRunning = false;
       });
-  }, tickMs);
+  }, REMINDER_TICK_MS);
 
   reminderTimer.unref?.();
+}
+
+const anyOpenShift = () => prisma.shift.findFirst({ where: { status: "OPEN" }, select: { id: true } });
+
+/** A shift closed: the reminders stop if no shift is open anywhere any more. */
+export async function sleepTicketRemindersIfNoShift() {
+  const epoch = reminderEpoch;
+  const open = await anyOpenShift();
+  if (open || epoch !== reminderEpoch || !reminderTimer) return;
+  clearInterval(reminderTimer);
+  reminderTimer = null;
+  reminderEpoch += 1;
+}
+
+/** Boot: the reminders run if a shift is open — or if that can't be read (the next close stops them). */
+export function startTicketReminders() {
+  const epoch = reminderEpoch;
+  anyOpenShift()
+    .then((open) => {
+      if (open && epoch === reminderEpoch) wakeTicketReminders();
+    })
+    .catch((e) => {
+      console.warn("ticket reminders: open shift check failed, running them", e);
+      if (epoch === reminderEpoch) wakeTicketReminders();
+    });
 }

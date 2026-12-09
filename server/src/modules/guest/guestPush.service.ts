@@ -43,7 +43,10 @@ function normalizeLang(raw: string | null | undefined): GuestLang {
   return String(raw ?? "").toLowerCase().startsWith("en") ? "en" : "cs";
 }
 
-function textFor(kind: GuestPushKind, lang: GuestLang, amountCzk?: number): Text {
+/** `amountCzk`: the bill issued; `count`: how many lines were taken off the order. */
+type TextOpts = { amountCzk?: number; count?: number };
+
+function textFor(kind: GuestPushKind, lang: GuestLang, { amountCzk, count = 1 }: TextOpts = {}): Text {
   const cs = lang === "cs";
 
   switch (kind) {
@@ -64,6 +67,11 @@ function textFor(kind: GuestPushKind, lang: GuestLang, amountCzk?: number): Text
         ? { title: "Objednávka byla zrušena", body: "Pokud to není správně, obraťte se na obsluhu." }
         : { title: "Order cancelled", body: "Talk to the staff if this isn't right." };
     case "ORDER_ITEM_CANCELLED":
+      if (count > 1) {
+        return cs
+          ? { title: "Objednávka byla upravena", body: "Některé položky byly odebrány." }
+          : { title: "Order updated", body: "Some items were removed." };
+      }
       return cs
         ? { title: "Objednávka byla upravena", body: "Jedna položka byla odebrána." }
         : { title: "Order updated", body: "One item was removed." };
@@ -113,7 +121,7 @@ async function pushToUsers(
   userIds: string[],
   kind: GuestPushKind,
   tag: string,
-  amountCzk?: number
+  opts?: TextOpts
 ) {
   const ids = Array.from(new Set(userIds.filter(Boolean)));
   if (ids.length === 0 || !isWebPushConfigured()) return;
@@ -137,7 +145,7 @@ async function pushToUsers(
   const ts = Date.now();
   await Promise.all(
     Array.from(byLang.entries()).map(([lang, list]) => {
-      const text = textFor(kind, lang, amountCzk);
+      const text = textFor(kind, lang, opts);
       return sendWebPush(
         list,
         {
@@ -212,7 +220,8 @@ export async function notifyGuestsOrderStatus(orderId: string, status: OrderStat
   await pushToUsers(users, kind, `guest_order:${order.id}:${status}`);
 }
 
-export async function notifyGuestsOrderItemCancelled(orderId: string, orderCancelled: boolean) {
+/** `count`: the lines one «Удалить» took off this order (one push for all of them). */
+export async function notifyGuestsOrderItemCancelled(orderId: string, orderCancelled: boolean, count = 1) {
   const order = await loadOrder(orderId);
   if (!order) return;
 
@@ -220,7 +229,8 @@ export async function notifyGuestsOrderItemCancelled(orderId: string, orderCance
   await pushToUsers(
     users,
     orderCancelled ? "ORDER_CANCELLED" : "ORDER_ITEM_CANCELLED",
-    orderCancelled ? `guest_order:${order.id}:CANCELLED` : `guest_order:${order.id}:item:${Date.now()}`
+    orderCancelled ? `guest_order:${order.id}:CANCELLED` : `guest_order:${order.id}:item:${Date.now()}`,
+    { count }
   );
 }
 
@@ -236,7 +246,6 @@ export async function notifyGuestCallUpdated(callId: string) {
     },
   });
   if (!call || !call.session.userId) return;
-  if (call.status === "NEW") return;
 
   const kind = kindForCall(call.type, call.status);
   if (!kind) return;
@@ -277,12 +286,11 @@ export async function notifyGuestsBillIssued(paymentRequestId: string) {
       id: true,
       tableId: true,
       billTotalCzk: true,
-      tipCzk: true,
       session: { select: { shiftId: true } },
     },
   });
   if (!pr) return;
 
   const users = await userIdsAtTable(pr.tableId, pr.session.shiftId);
-  await pushToUsers(users, "BILL_ISSUED", `guest_payment:${pr.id}:issued`, pr.billTotalCzk);
+  await pushToUsers(users, "BILL_ISSUED", `guest_payment:${pr.id}:issued`, { amountCzk: pr.billTotalCzk });
 }

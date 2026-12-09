@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { prisma } from "../../db/prisma";
 import { HttpError } from "../../utils/httpError";
 
@@ -27,8 +28,8 @@ export function invalidateOpenShiftCache(venueId?: number) {
   openShiftCache.clear();
 }
 
-async function queryOpenShift(venueId: number) {
-  const shift = await prisma.shift.findFirst({
+function queryOpenShift(venueId: number): Promise<OpenShiftSnapshot | null> {
+  return prisma.shift.findFirst({
     where: { venueId, status: "OPEN" },
     orderBy: { openedAt: "desc" },
     select: {
@@ -39,8 +40,6 @@ async function queryOpenShift(venueId: number) {
       closedAt: true,
     },
   });
-
-  return (shift ?? null) as OpenShiftSnapshot | null;
 }
 
 export async function getOpenShift(venueId: number, opts?: { fresh?: boolean }) {
@@ -69,6 +68,16 @@ export async function getOpenShiftOrThrow(venueId: number, opts?: { fresh?: bool
   return shift;
 }
 
+/**
+ * In a transaction, after the table's row lock: the shift is still open, and
+ * stays open until the caller commits — shift close updates this row, so it
+ * waits for us and its report then counts what we wrote.
+ */
+export async function lockOpenShift(tx: Prisma.TransactionClient, shiftId: string, message = "No active shift") {
+  const open = await tx.$queryRaw<unknown[]>`SELECT 1 FROM "Shift" WHERE id = ${shiftId} AND status = 'OPEN' FOR SHARE`;
+  if (open.length === 0) throw new HttpError(409, "SHIFT_NOT_OPEN", message);
+}
+
 type AttachedSession = {
   id: string;
   shiftId: string | null;
@@ -82,8 +91,6 @@ type AttachedSession = {
  * already. Uses a fresh shift lookup (skipping the cache) so a guest action
  * never binds to a just-closed shift — otherwise the resulting call/order would
  * be invisible on the staff dashboard, which filters by the open shift.
- *
- * Shared by the guest-facing calls / orders / payments routes.
  */
 export async function attachSessionToActiveShiftIfNeeded(
   sessionId: string

@@ -1,4 +1,5 @@
 import type { NextFunction, Request, Response } from "express";
+import { ZodError } from "zod";
 import { HttpError } from "../utils/httpError";
 
 export function errorHandler(
@@ -14,6 +15,12 @@ export function errorHandler(
 		return res
 			.status(err.status)
 			.json({ error: err.code, message: err.message });
+	}
+
+	// A request that doesn't match its schema (query, params) is the caller's
+	// mistake, not a crash.
+	if (err instanceof ZodError) {
+		return res.status(400).json({ error: "INVALID_INPUT", message: err.issues[0]?.message ?? "Invalid input" });
 	}
 
 	// Client errors raised by Express / body-parser (malformed JSON

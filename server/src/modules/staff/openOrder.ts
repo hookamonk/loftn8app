@@ -11,14 +11,13 @@ export async function upsertOpenTableOrder(
     tableId: number;
     sessionId: string;
     userId?: string | null;
-    shiftId?: string | null;
-    comment?: string | null;
+    shiftId: string;
   }
 ) {
   // Scope the "open order to append to" and the paid-through cutoff to the
   // CURRENT shift, so a stale unpaid order left over from a previous shift at
   // this table can't be merged into (and re-billed on) the current session.
-  const shiftScope = params.shiftId ? { session: { shiftId: params.shiftId } } : {};
+  const shiftScope = { session: { shiftId: params.shiftId } };
 
   const latestConfirmedPayment = await tx.paymentRequest.findFirst({
     where: {
@@ -48,19 +47,8 @@ export async function upsertOpenTableOrder(
         : {}),
     },
     orderBy: { createdAt: "desc" },
-    select: {
-      id: true,
-      comment: true,
-    },
+    select: { id: true },
   });
-
-  const mergedComment = (() => {
-    const left = String(existingOpenOrder?.comment ?? "").trim();
-    const right = String(params.comment ?? "").trim();
-    if (!left) return right || null;
-    if (!right || left === right) return left;
-    return `${left} | ${right}`;
-  })();
 
   if (existingOpenOrder) {
     return tx.order.update({
@@ -68,7 +56,6 @@ export async function upsertOpenTableOrder(
       data: {
         sessionId: params.sessionId,
         userId: params.userId ?? null,
-        comment: mergedComment,
       },
       select: { id: true },
     });
@@ -80,7 +67,6 @@ export async function upsertOpenTableOrder(
       tableId: params.tableId,
       userId: params.userId ?? null,
       status: "NEW",
-      comment: params.comment?.trim() || null,
     },
     select: { id: true },
   });

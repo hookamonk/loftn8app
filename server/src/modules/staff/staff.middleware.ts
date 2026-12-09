@@ -7,15 +7,7 @@ import type { StaffRole } from "@prisma/client";
 import { normalizeVenueSlug, resolveVenueSlug } from "../../config/venues";
 import { clearAuthCookie, setAuthCookie } from "../../utils/cookies";
 
-declare global {
-  namespace Express {
-    interface Request {
-      staff?: { staffId: string; venueId: number; role: StaffRole };
-    }
-  }
-}
-
-export const STAFF_COOKIE_NAME = "sid";
+const STAFF_COOKIE_NAME = "sid";
 
 // A staff login lasts 7 days and slides: a token older than a day is re-issued
 // on the next request, so a tablet that stays open never silently logs out.
@@ -26,20 +18,26 @@ const STAFF_TOKEN_REFRESH_AFTER_SEC = 60 * 60 * 24;
 // No insecure fallback — a hardcoded default would let anyone forge ADMIN tokens.
 const JWT_STAFF_SECRET = env.JWT_STAFF_SECRET;
 
-export function setStaffCookie(res: Response, token: string, maxAgeSeconds: number) {
-  setAuthCookie(res, STAFF_COOKIE_NAME, token, maxAgeSeconds);
-}
-
 export function clearStaffCookie(res: Response) {
   clearAuthCookie(res, STAFF_COOKIE_NAME);
 }
 
-/** Sign a fresh 7-day staff token and put it in the cookie. */
-export function issueStaffSession(res: Response, staff: { id: string; venueId: number; role: StaffRole }) {
-  const token = jwt.sign({ staffId: staff.id, venueId: staff.venueId, role: staff.role }, JWT_STAFF_SECRET, {
-    expiresIn: STAFF_TOKEN_TTL_SEC,
-  });
-  setStaffCookie(res, token, STAFF_TOKEN_TTL_SEC);
+/**
+ * Sign a fresh 7-day staff token and put it in the cookie. `sv` is the
+ * account's sessionVersion: a new password (staff:sync) bumps it, and every
+ * token signed before stops working. A token from before `sv` existed counts
+ * as version 0, so the update itself logs nobody out.
+ */
+export function issueStaffSession(
+  res: Response,
+  staff: { id: string; venueId: number; role: StaffRole; sessionVersion: number }
+) {
+  const token = jwt.sign(
+    { staffId: staff.id, venueId: staff.venueId, role: staff.role, sv: staff.sessionVersion },
+    JWT_STAFF_SECRET,
+    { expiresIn: STAFF_TOKEN_TTL_SEC }
+  );
+  setAuthCookie(res, STAFF_COOKIE_NAME, token, STAFF_TOKEN_TTL_SEC);
 }
 
 const staffAuthRequired = () => new HttpError(401, "STAFF_AUTH_REQUIRED", "Staff auth required");
@@ -50,7 +48,7 @@ export const requireStaffAuth: RequestHandler = async (req, res, next) => {
     if (!token) throw staffAuthRequired();
 
     // A missing, forged or expired token is "log in again" (401), never a 500.
-    let payload: { staffId: string; venueId: number; role: StaffRole; iat?: number };
+    let payload: { staffId: string; sv?: unknown; iat?: number };
     try {
       payload = jwt.verify(token, JWT_STAFF_SECRET) as typeof payload;
     } catch {
@@ -69,6 +67,12 @@ export const requireStaffAuth: RequestHandler = async (req, res, next) => {
     if (!staff || !staff.isActive) {
       clearStaffCookie(res);
       throw new HttpError(401, "STAFF_INVALID", "Staff session invalid");
+    }
+    // Signed before the password last changed: log in again.
+    const tokenVersion = typeof payload.sv === "number" ? payload.sv : 0;
+    if (tokenVersion !== staff.sessionVersion) {
+      clearStaffCookie(res);
+      throw staffAuthRequired();
     }
 
     const requestedVenueSlug = String(req.headers["x-venue-slug"] ?? "").trim();

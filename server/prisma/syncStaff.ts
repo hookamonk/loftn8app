@@ -10,7 +10,9 @@
  * STAFF_<VENUE>_<ROLE>_USERNAME / _PASSWORD, e.g. STAFF_GARDEN_KITCHEN_PASSWORD.
  * A role without a password is skipped, never given a weak one — except with
  * NODE_ENV=development, where a NEW account gets `<username>_1234`. An
- * existing account's password changes only through its env variable.
+ * existing account's password changes only through its env variable; a new
+ * password logs that account out on every device (the same one changes
+ * nothing). A password shorter than 10 characters is applied with a warning.
  */
 import "dotenv/config";
 import { PrismaClient } from "@prisma/client";
@@ -29,6 +31,7 @@ async function main() {
   // a shell where NODE_ENV is simply unset must not hand out weak passwords.
   const allowDefaultPasswords = process.env.NODE_ENV === "development";
   let skipped = 0;
+  let weak = 0;
 
   for (const def of VENUES) {
     const venue = await prisma.venue.findFirst({
@@ -50,13 +53,16 @@ async function main() {
 
     console.log(`\n${venue.name}`);
     for (const r of results) {
-      const mark = r.status === "skipped" ? "⚠️ " : "✅";
+      const mark = r.status === "skipped" || r.warning ? "⚠️ " : "✅";
       if (r.status === "skipped") skipped += 1;
-      console.log(`  ${mark} ${r.label.padEnd(24)} ${r.username.padEnd(24)} ${r.status}${r.note ? ` · ${r.note}` : ""}`);
+      if (r.warning) weak += 1;
+      const notes = [r.note, r.warning].filter(Boolean).map((text) => ` · ${text}`).join("");
+      console.log(`  ${mark} ${r.label.padEnd(24)} ${r.username.padEnd(24)} ${r.status}${notes}`);
     }
   }
 
-  console.log(skipped ? `\nГотово, пропущено: ${skipped}.` : "\nГотово.");
+  const problems = [skipped ? `пропущено: ${skipped}` : "", weak ? `слабых паролей: ${weak}` : ""].filter(Boolean);
+  console.log(problems.length ? `\nГотово, ${problems.join(", ")}.` : "\nГотово.");
 }
 
 main()

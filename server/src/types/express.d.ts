@@ -1,4 +1,4 @@
-import type { GuestSession, User } from "@prisma/client";
+import type { GuestSession, StaffRole, User } from "@prisma/client";
 
 type RequestGuestSession = Pick<
   GuestSession,
@@ -23,11 +23,10 @@ declare global {
     interface Request {
       guestSession?: RequestGuestSession;
       user?: User;
-      /** Set by the guest /me and /session lookups: why the gsid cookie was not used. */
-      __guestSessionExpired?: boolean;
-      __guestSessionBranchMismatch?: boolean;
+      /** Set by requireStaffAuth (role and venue read from the database). */
+      staff?: { staffId: string; venueId: number; role: StaffRole };
     }
   }
 }
 
-export {};  
+export {};

@@ -3,6 +3,7 @@ import cors from "cors";
 import cookieParser from "cookie-parser";
 import { env } from "./config/env";
 import { errorHandler, notFoundHandler } from "./middleware/errorHandler";
+import { isEmailConfigured, missingEmailSettings } from "./utils/mailer";
 
 import { authRouter } from "./modules/auth/auth.routes";
 import { accountRouter } from "./modules/account/account.routes";
@@ -14,6 +15,8 @@ import { staffRouter } from "./modules/staff/staff.router";
 import { startTicketReminders } from "./modules/staff/tickets.service";
 
 const app = express();
+// No "X-Powered-By: Express": it only tells a scanner what to try.
+app.disable("x-powered-by");
 
 // Behind the Vercel rewrite / Render proxy — trust the first proxy so req.ip reflects the real client
 // (needed for rate limiting and logging).
@@ -90,9 +93,9 @@ app.listen(env.PORT, () => {
       "⚠️  Web push DISABLED: set VAPID_SUBJECT, VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY to enable staff push notifications."
     );
   }
-  if (env.NODE_ENV === "production" && !(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS)) {
+  if (env.NODE_ENV === "production" && !isEmailConfigured()) {
     console.warn(
-      "⚠️  SMTP not fully configured in production: OTP/password-reset e-mails cannot be delivered (codes are NOT exposed in the API)."
+      `⚠️  SMTP not fully configured in production (missing: ${missingEmailSettings().join(", ")}): OTP/password-reset e-mails cannot be delivered (codes are NOT exposed in the API).`
     );
   }
 });

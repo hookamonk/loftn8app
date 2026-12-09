@@ -31,10 +31,22 @@ async function resolveOneVenue(raw: unknown): Promise<{ id: number; slug: string
   return venue;
 }
 
+/** An optional text: emptied in the editor → null (no translation / description). */
 function nullableTrimmed(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed ? trimmed : null;
+}
+
+// Postgres int4: a larger id or sort would fail in the database (a 500).
+const INT4_MAX = 2_147_483_647;
+const IdSchema = z.number().int().positive().max(INT4_MAX);
+const SortSchema = z.number().int().min(-1_000_000).max(1_000_000);
+
+function parseId(raw: unknown) {
+  const id = Number(raw);
+  if (!Number.isInteger(id) || id <= 0 || id > INT4_MAX) throw new HttpError(400, "INVALID_INPUT", "Bad id");
+  return id;
 }
 
 // ===== READ (full menu incl. inactive items, for editing) =====
@@ -67,6 +79,7 @@ staffMenuAdminRouter.get(
           id: i.id,
           name: i.name,
           nameCs: i.nameCs ?? null,
+          nameRu: i.nameRu ?? null,
           description: i.description,
           descriptionCs: i.descriptionCs ?? null,
           priceCzk: i.priceCzk,
@@ -85,9 +98,10 @@ staffMenuAdminRouter.get(
 // ===== CATEGORIES =====
 const CategoryCreateSchema = z.object({
   name: z.string().trim().min(1).max(120),
-  nameCs: z.string().trim().max(120).optional(),
+  // Optional texts: missing, empty or null all mean "none".
+  nameCs: z.string().trim().max(120).nullable().optional(),
   section: z.enum(SECTIONS),
-  sort: z.number().int().optional(),
+  sort: SortSchema.optional(),
 });
 
 staffMenuAdminRouter.post(
@@ -111,7 +125,7 @@ staffMenuAdminRouter.post(
       data: {
         venueId: venue.id,
         name: body.name,
-        nameCs: body.nameCs ?? null,
+        nameCs: nullableTrimmed(body.nameCs),
         section: body.section as Section,
         sort,
       },
@@ -126,15 +140,14 @@ const CategoryUpdateSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   nameCs: z.string().trim().max(120).nullable().optional(),
   section: z.enum(SECTIONS).optional(),
-  sort: z.number().int().optional(),
+  sort: SortSchema.optional(),
 });
 
 staffMenuAdminRouter.patch(
   "/categories/:id",
   asyncHandler(async (req, res) => {
     const venue = await resolveOneVenue(req.query.venue);
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id)) throw new HttpError(400, "INVALID_INPUT", "Bad id");
+    const id = parseId(req.params.id);
 
     const parsed = CategoryUpdateSchema.safeParse(req.body);
     if (!parsed.success) throw new HttpError(400, "INVALID_INPUT", "Invalid category");
@@ -150,7 +163,7 @@ staffMenuAdminRouter.patch(
       where: { id },
       data: {
         ...(body.name !== undefined ? { name: body.name } : {}),
-        ...(body.nameCs !== undefined ? { nameCs: body.nameCs } : {}),
+        ...(body.nameCs !== undefined ? { nameCs: nullableTrimmed(body.nameCs) } : {}),
         ...(body.section !== undefined ? { section: body.section as Section } : {}),
         ...(body.sort !== undefined ? { sort: body.sort } : {}),
       },
@@ -165,8 +178,7 @@ staffMenuAdminRouter.delete(
   "/categories/:id",
   asyncHandler(async (req, res) => {
     const venue = await resolveOneVenue(req.query.venue);
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id)) throw new HttpError(400, "INVALID_INPUT", "Bad id");
+    const id = parseId(req.params.id);
 
     const category = await prisma.menuCategory.findFirst({
       where: { id, venueId: venue.id },
@@ -190,22 +202,26 @@ staffMenuAdminRouter.delete(
 
 // ===== ITEMS =====
 // A photo is a site path ("/menu/…", served by the web app) or an https URL.
+// Not "//host/…" or "/\host/…": browsers read those as another site's address.
 const ImageUrlSchema = z
   .string()
   .trim()
   .max(500)
-  .refine((v) => v.startsWith("/") || v.startsWith("https://"), "Image must be /path or https://");
+  .refine((v) => /^\/(?![/\\])/.test(v) || v.startsWith("https://"), "Image must be /path or https://");
 
 const ItemCreateSchema = z.object({
-  categoryId: z.number().int(),
+  categoryId: IdSchema,
   name: z.string().trim().min(1).max(160),
-  nameCs: z.string().trim().max(160).optional(),
-  description: z.string().trim().max(1000).optional(),
-  descriptionCs: z.string().trim().max(1000).optional(),
+  // Optional texts: missing, empty or null all mean "none".
+  nameCs: z.string().trim().max(160).nullable().optional(),
+  // How the waiters say it in Russian: their search only.
+  nameRu: z.string().trim().max(160).nullable().optional(),
+  description: z.string().trim().max(1000).nullable().optional(),
+  descriptionCs: z.string().trim().max(1000).nullable().optional(),
   priceCzk: z.number().int().min(0).max(1_000_000),
-  sort: z.number().int().optional(),
+  sort: SortSchema.optional(),
   isActive: z.boolean().optional(),
-  imageUrl: ImageUrlSchema.optional(),
+  imageUrl: ImageUrlSchema.nullable().optional(),
   // Only waiters and managers see it.
   staffOnly: z.boolean().optional(),
   // Made by another station than its category's; null = the category's.
@@ -243,7 +259,8 @@ staffMenuAdminRouter.post(
       data: {
         categoryId: body.categoryId,
         name: body.name,
-        nameCs: body.nameCs ?? null,
+        nameCs: nullableTrimmed(body.nameCs),
+        nameRu: nullableTrimmed(body.nameRu),
         description: nullableTrimmed(body.description),
         descriptionCs: nullableTrimmed(body.descriptionCs),
         priceCzk: body.priceCzk,
@@ -261,13 +278,14 @@ staffMenuAdminRouter.post(
 );
 
 const ItemUpdateSchema = z.object({
-  categoryId: z.number().int().optional(),
+  categoryId: IdSchema.optional(),
   name: z.string().trim().min(1).max(160).optional(),
   nameCs: z.string().trim().max(160).nullable().optional(),
+  nameRu: z.string().trim().max(160).nullable().optional(),
   description: z.string().trim().max(1000).nullable().optional(),
   descriptionCs: z.string().trim().max(1000).nullable().optional(),
   priceCzk: z.number().int().min(0).max(1_000_000).optional(),
-  sort: z.number().int().optional(),
+  sort: SortSchema.optional(),
   isActive: z.boolean().optional(),
   imageUrl: ImageUrlSchema.nullable().optional(),
   staffOnly: z.boolean().optional(),
@@ -278,8 +296,7 @@ staffMenuAdminRouter.patch(
   "/items/:id",
   asyncHandler(async (req, res) => {
     const venue = await resolveOneVenue(req.query.venue);
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id)) throw new HttpError(400, "INVALID_INPUT", "Bad id");
+    const id = parseId(req.params.id);
 
     const parsed = ItemUpdateSchema.safeParse(req.body);
     if (!parsed.success) throw new HttpError(400, "INVALID_INPUT", "Invalid item");
@@ -302,13 +319,10 @@ staffMenuAdminRouter.patch(
       data: {
         ...(body.categoryId !== undefined ? { categoryId: body.categoryId } : {}),
         ...(body.name !== undefined ? { name: body.name } : {}),
-        ...(body.nameCs !== undefined ? { nameCs: body.nameCs } : {}),
-        ...(body.description !== undefined
-          ? { description: body.description ? body.description.trim() : null }
-          : {}),
-        ...(body.descriptionCs !== undefined
-          ? { descriptionCs: body.descriptionCs ? body.descriptionCs.trim() : null }
-          : {}),
+        ...(body.nameCs !== undefined ? { nameCs: nullableTrimmed(body.nameCs) } : {}),
+        ...(body.nameRu !== undefined ? { nameRu: nullableTrimmed(body.nameRu) } : {}),
+        ...(body.description !== undefined ? { description: nullableTrimmed(body.description) } : {}),
+        ...(body.descriptionCs !== undefined ? { descriptionCs: nullableTrimmed(body.descriptionCs) } : {}),
         ...(body.priceCzk !== undefined ? { priceCzk: body.priceCzk } : {}),
         ...(body.sort !== undefined ? { sort: body.sort } : {}),
         ...(body.isActive !== undefined ? { isActive: body.isActive } : {}),
@@ -327,8 +341,7 @@ staffMenuAdminRouter.delete(
   "/items/:id",
   asyncHandler(async (req, res) => {
     const venue = await resolveOneVenue(req.query.venue);
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id)) throw new HttpError(400, "INVALID_INPUT", "Bad id");
+    const id = parseId(req.params.id);
 
     const existing = await prisma.menuItem.findFirst({
       where: { id, category: { venueId: venue.id } },

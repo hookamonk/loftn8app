@@ -11,10 +11,10 @@ import { callWaiter, stationCallState } from "./stationCalls.service";
 /**
  * Station tickets for the current shift.
  *
- *   GET  /staff/tickets?view=active|served
+ *   GET  /staff/tickets?view=active|history   history: everything of this shift («История»)
+ *                                             (served: old cached phones' «Выданные за смену»)
  *   POST /staff/tickets/:id/accept   station: «Принять»
- *   POST /staff/tickets/:id/ready    station: «Готово»
- *   POST /staff/tickets/:id/served   waiter / hookah master: «Выдано»
+ *   POST /staff/tickets/:id/ready    station: «Готово» — on its way to the table, the waiter is alerted
  *   POST /staff/tickets/:id/eta      station: «Выдача через 10–40 мин» (busy hours)
  *   POST /staff/tickets/:id/items/:itemId/ready   kitchen: one dish ready («по готовности»)
  *   POST /staff/tickets/call-waiter  station: «Позвать официанта»
@@ -26,37 +26,41 @@ export const staffTicketsRouter = Router();
 staffTicketsRouter.use(requireStaffAuth);
 
 const ListQuerySchema = z.object({
-  view: z.enum(["active", "served"]).default("active"),
+  view: z.enum(["active", "history", "served"]).default("active"),
 });
 
 staffTicketsRouter.get(
   "/",
   asyncHandler(async (req, res) => {
-    const { view } = ListQuerySchema.parse(req.query);
+    const parsed = ListQuerySchema.safeParse(req.query);
+    if (!parsed.success) throw new HttpError(400, "INVALID_INPUT", "view: active | history");
+    const { view } = parsed.data;
     const venueId = req.staff!.venueId;
     const shift = await getOpenShiftOrThrow(venueId);
 
-    const [tickets, stationCall] = await Promise.all([
+    const [{ tickets, readySince }, stationCall] = await Promise.all([
       listTickets({ venueId, shiftId: shift.id, role: req.staff!.role, view }),
-      // A station tablet also sees its «Позвать официанта» state.
-      stationCallState(venueId, shift.id, req.staff!.role),
+      // A station tablet also sees its «Позвать официанта» state (on its main screen only).
+      view === "active" ? stationCallState(venueId, shift.id, req.staff!.role) : null,
     ]);
-    res.json({ ok: true, tickets, stationCall, serverTime: new Date().toISOString() });
+    // shiftId: a station tablet joins a newly opened shift by itself.
+    res.json({ ok: true, shiftId: shift.id, tickets, readySince, stationCall, serverTime: new Date().toISOString() });
   })
 );
 
-const ACTIONS: TicketAction[] = ["accept", "ready", "served"];
+const ACTIONS: TicketAction[] = ["accept", "ready"];
 
 for (const action of ACTIONS) {
   staffTicketsRouter.post(
     `/:id/${action}`,
     asyncHandler(async (req, res) => {
       const venueId = req.staff!.venueId;
-      await getOpenShiftOrThrow(venueId);
+      const shift = await getOpenShiftOrThrow(venueId);
 
       const result = await moveTicket({
         ticketId: String(req.params.id),
         venueId,
+        shiftId: shift.id,
         staffId: req.staff!.staffId,
         role: req.staff!.role,
         action,
@@ -79,7 +83,7 @@ staffTicketsRouter.post(
   "/:id/eta",
   asyncHandler(async (req, res) => {
     const venueId = req.staff!.venueId;
-    await getOpenShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
     const parsed = EtaSchema.safeParse(req.body);
     if (!parsed.success) throw new HttpError(400, "INVALID_INPUT", "Время: от 10 до 40 минут");
     const { minutes } = parsed.data;
@@ -87,6 +91,7 @@ staffTicketsRouter.post(
     const result = await setTicketEta({
       ticketId: String(req.params.id),
       venueId,
+      shiftId: shift.id,
       staffId: req.staff!.staffId,
       role: req.staff!.role,
       minutes,
@@ -100,10 +105,11 @@ staffTicketsRouter.post(
   "/:id/items/:itemId/ready",
   asyncHandler(async (req, res) => {
     const venueId = req.staff!.venueId;
-    await getOpenShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
     const result = await markLinesReady({
       ticketId: String(req.params.id),
       venueId,
+      shiftId: shift.id,
       staffId: req.staff!.staffId,
       role: req.staff!.role,
       deviceId: staffDeviceOf(req),

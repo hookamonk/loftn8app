@@ -4,6 +4,8 @@ import { asyncHandler } from "../../utils/asyncHandler";
 import { HttpError } from "../../utils/httpError";
 import { requireStaffAuth, requireStaffRole } from "./staff.middleware";
 import { getOpenShift, getOpenShiftOrThrow, invalidateOpenShiftCache } from "./shiftCache";
+import { emitStaffEvent } from "./staffEvents";
+import { sleepTicketRemindersIfNoShift, wakeTicketReminders } from "./tickets.service";
 import { toPublicTable } from "./tableView";
 
 export const staffShiftRouter = Router();
@@ -73,7 +75,7 @@ staffShiftRouter.post(
         select: { id: true },
       });
       if (existing) {
-        throw new HttpError(409, "SHIFT_ALREADY_OPEN", "Shift is already open");
+        throw new HttpError(409, "SHIFT_ALREADY_OPEN", "Смена уже открыта");
       }
 
       return tx.shift.create({
@@ -103,6 +105,9 @@ staffShiftRouter.post(
     });
 
     invalidateOpenShiftCache(venueId);
+    // Every screen of the venue (a station tablet waiting for the shift too) refreshes now.
+    emitStaffEvent(venueId, { kind: "DATA_CHANGED" });
+    wakeTicketReminders();
 
     res.json({ ok: true, shift });
   })
@@ -150,11 +155,9 @@ staffShiftRouter.post(
     const venueId = req.staff!.venueId;
     const managerId = req.staff!.staffId;
 
-    const now = new Date();
-
     // Same per-venue advisory lock as /open: opening and closing (or two
     // managers closing) never interleave. The shift is read fresh inside it.
-    const shift = await prisma.$transaction(async (tx) => {
+    const closed = await prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${venueId})`;
 
       const open = await tx.shift.findFirst({
@@ -163,27 +166,25 @@ staffShiftRouter.post(
         select: { id: true },
       });
       if (!open) {
-        throw new HttpError(404, "SHIFT_NOT_FOUND", "Active shift not found");
+        throw new HttpError(404, "SHIFT_NOT_FOUND", "Смена не открыта");
       }
 
-      const closed = await tx.shift.updateMany({
-        where: { id: open.id, status: "OPEN" },
-        data: {
-          status: "CLOSED",
-          closedAt: now,
-          closedByManagerId: managerId,
-        },
-      });
-      if (closed.count === 0) {
-        throw new HttpError(409, "SHIFT_ALREADY_CLOSED", "Shift is already closed");
+      // The shift's row lock first, the closing time after it. A bill being
+      // issued or confirmed holds this row FOR SHARE: the lock waits until it
+      // is committed, so it is seen below and its payment falls inside the
+      // shift's window (the report, «Закрытые счета»). A bill started after
+      // this finds the shift closed. NO KEY UPDATE (what the update takes
+      // anyway): rows that only reference the shift are not held up.
+      const [row] = await tx.$queryRaw<Array<{ status: string }>>`
+        SELECT status FROM "Shift" WHERE id = ${open.id} FOR NO KEY UPDATE`;
+      if (row?.status !== "OPEN") {
+        throw new HttpError(409, "SHIFT_ALREADY_CLOSED", "Смена уже закрыта");
       }
+      const now = new Date();
 
       // A bill still waiting may already be paid at the terminal: it is never
       // cancelled silently — the shift stays open until staff confirm or
-      // cancel it (the throw rolls the close back). Checked AFTER the Shift
-      // update on purpose: bill creation holds this row FOR SHARE, so the
-      // update above waited for any bill being written, and this read sees it;
-      // a bill started after the update finds the shift closed.
+      // cancel it.
       const pending = await tx.paymentRequest.findMany({
         where: { status: "PENDING", session: { shiftId: open.id } },
         orderBy: { createdAt: "asc" },
@@ -198,6 +199,11 @@ staffShiftRouter.post(
         );
       }
 
+      await tx.shift.update({
+        where: { id: open.id },
+        data: { status: "CLOSED", closedAt: now, closedByManagerId: managerId },
+      });
+
       await tx.shiftParticipant.updateMany({
         where: { shiftId: open.id, isActive: true },
         data: { isActive: false, leftAt: now },
@@ -208,11 +214,13 @@ staffShiftRouter.post(
         data: { endedAt: now },
       });
 
-      return open;
+      return { shiftId: open.id, closedAt: now };
     }, { timeout: 15000, maxWait: 5000 });
 
     invalidateOpenShiftCache(venueId);
+    emitStaffEvent(venueId, { kind: "DATA_CHANGED" });
+    void sleepTicketRemindersIfNoShift().catch((e) => console.warn("ticket reminders: sleep check failed", e));
 
-    res.json({ ok: true, shiftId: shift.id, closedAt: now });
+    res.json({ ok: true, shiftId: closed.shiftId, closedAt: closed.closedAt });
   })
 );

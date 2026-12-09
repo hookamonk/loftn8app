@@ -98,10 +98,6 @@ model GuestSession {
   shiftId   String?
   startedAt DateTime         @default(now())
   endedAt   DateTime?
-  // After a bill is fully paid the guest is asked "stay & order more?". When
-  // they choose to stay this flips true and the post-payment auto-end timer is
-  // suspended until the next payment re-arms the prompt.
-  stayOptIn Boolean          @default(false)
   // A waiter or manager attached this registered guest to the table by hand
   // (the guest didn't scan): who and when — the shift report's journal.
   boundById String?
@@ -116,7 +112,6 @@ model GuestSession {
 
   @@index([tableId, endedAt])
   @@index([userId, endedAt])
-  @@index([shiftId, endedAt])
   // Active-session-by-table lookups across a shift (dashboard /tables).
   @@index([shiftId, endedAt, tableId])
 }
@@ -139,6 +134,8 @@ model User {
   cardNumber         String    @unique @default(dbgenerated("lpad((nextval('\"User_cardNumber_seq\"'::regclass))::text, 9, '0'::text)"))
   role               UserRole  @default(USER)
   privacyAcceptedAt  DateTime?
+  // Goes up when the password changes: every login made before stops working.
+  sessionVersion     Int       @default(0)
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 
@@ -185,6 +182,9 @@ model MenuItem {
   // Czech translations (base name/description are English). Null → fall back to base.
   nameCs        String?
   descriptionCs String?
+  // How the waiters say it in Russian («батат», «кола»): only for the staff
+  // search, never shown anywhere.
+  nameRu        String?
   priceCzk    Int
   imageUrl    String?
   isActive    Boolean      @default(true)
@@ -203,8 +203,8 @@ model MenuItem {
 }
 
 // Order.status is derived from its station tickets (see tickets.service.ts):
-// NEW until a station accepts, IN_PROGRESS while anything is being made or
-// waiting to be carried out, DELIVERED once every ticket is served.
+// NEW until a station accepts, IN_PROGRESS while anything is being made,
+// DELIVERED once every ticket is ready (the waiter carries it out).
 model Order {
   id        String       @id @default(cuid())
   sessionId String
@@ -235,7 +235,8 @@ model OrderItem {
   // Station ticket the line was sent on. Null only for lines created before
   // station tickets existed.
   ticketId   String?
-  // «По готовности» tickets only: when this dish was ready / carried out.
+  // «По готовности» tickets only: when this dish was ready — and on its way
+  // to the table (both are set together).
   readyAt    DateTime?
   servedAt   DateTime?
   // A sushi set's pick: the roll the waiter chose for the set — 0 Kč, on the
@@ -255,7 +256,8 @@ model OrderItem {
 
 // One batch of lines for one station (kitchen, bar or hookah zone), created
 // every time a waiter or hookah master sends an order or an add-on.
-//   NEW → ACCEPTED (station saw it) → READY (made) → SERVED (carried out)
+//   NEW → ACCEPTED (station saw it) → SERVED («Готово»: made; the waiter is
+//   alerted and carries it out — nobody marks «Выдано»)
 // CANCELLED when the manager removed every line on it.
 model StationTicket {
   id             String       @id @default(cuid())
@@ -360,9 +362,6 @@ model StaffCall {
   tableId   Int
   type      CallType
   message   String?
-  // For order requests: the dishes the guest picked in the menu, so staff can
-  // see the selection and place the actual order. Shape: [{ menuItemId, qty }].
-  requestedItemsJson Json?
   status    CallStatus   @default(NEW)
   createdAt DateTime     @default(now())
   updatedAt DateTime     @default(now()) @updatedAt
@@ -400,7 +399,6 @@ model PaymentRequest {
 
   @@index([tableId, status, createdAt])
   @@index([sessionId, status, createdAt])
-  @@index([confirmedAt])
   // "latest confirmed payment for table" sorts by confirmedAt.
   @@index([tableId, status, confirmedAt])
 }
@@ -429,6 +427,8 @@ model StaffUser {
   username             String                  @unique
   passwordHash         String
   isActive             Boolean                 @default(true)
+  // Goes up when the password changes: every device signed in before is out.
+  sessionVersion       Int                     @default(0)
   createdAt            DateTime                @default(now())
   updatedAt            DateTime                @updatedAt
   loyaltyTxns          LoyaltyTransaction[]
@@ -465,6 +465,10 @@ model PaymentConfirmation {
   staff            StaffUser           @relation(fields: [staffId], references: [id])
   user             User?               @relation(fields: [userId], references: [id])
   venue            Venue               @relation(fields: [venueId], references: [id])
+
+  // Shift report, «Закрытые счета», admin stats; the guest's receipts.
+  @@index([venueId, createdAt])
+  @@index([userId, createdAt])
 }
 
 model LoyaltyTransaction {
@@ -503,6 +507,9 @@ model LoyaltyAdjustment {
   staffId      String
   amountCzk    Int
   reason       String?
+  // The admin screen's id for this one operation: a repeat after a lost
+  // answer finds it instead of crediting / writing off twice.
+  clientOpId   String?             @unique
   loyaltyTxnId String?             @unique
   createdAt    DateTime            @default(now())
   venue        Venue               @relation(fields: [venueId], references: [id])
@@ -572,6 +579,7 @@ enum StaffRole {
 enum TicketStatus {
   NEW
   ACCEPTED
+  // No longer set: «Готово» is SERVED now. Kept so older rows stay readable.
   READY
   SERVED
   CANCELLED

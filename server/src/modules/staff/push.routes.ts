@@ -5,47 +5,34 @@ import { asyncHandler } from "../../utils/asyncHandler";
 import { validate } from "../../middleware/validate";
 import { staffDeviceOf } from "./staffDevice";
 import { requireStaffAuth } from "./staff.middleware";
-import { HttpError } from "../../utils/httpError";
 import { pushToStaff } from "./push.service";
-import { env } from "../../config/env";
 import { rateLimit } from "../../middleware/rateLimit";
-import { MAX_PUSH_SUBSCRIPTIONS, isAllowedPushEndpoint } from "../push/webPushSender";
+import {
+  MAX_PUSH_SUBSCRIPTIONS,
+  PushEndpointSchema,
+  PushSubscriptionSchema,
+  assertAllowedPushEndpoint,
+  sendVapidPublicKey,
+} from "../push/webPushSender";
 
 export const staffPushRouter = Router();
 
-// public key
-staffPushRouter.get(
-  "/vapid-public-key",
-  asyncHandler(async (_req, res) => {
-    const key = env.VAPID_PUBLIC_KEY;
-    if (!key) throw new HttpError(500, "VAPID_NOT_CONFIGURED", "VAPID_PUBLIC_KEY missing");
-    res.json({ publicKey: key });
-  })
-);
-
-const SubscribeSchema = z.object({
-  endpoint: z.string().url(),
-  keys: z.object({
-    p256dh: z.string().min(10),
-    auth: z.string().min(10),
-  }),
-});
+// The service worker also asks it here when the browser rotates a guest's subscription.
+staffPushRouter.get("/vapid-public-key", sendVapidPublicKey);
 
 staffPushRouter.post(
   "/subscribe",
   requireStaffAuth,
-  validate(SubscribeSchema),
+  validate(PushSubscriptionSchema),
   asyncHandler(async (req, res) => {
-    const sub = req.body as z.infer<typeof SubscribeSchema>;
+    const sub = req.body as z.infer<typeof PushSubscriptionSchema>;
     const staffId = req.staff!.staffId;
     const venueId = req.staff!.venueId;
     const ua = String(req.headers["user-agent"] ?? "");
     // Re-subscribing from the service worker has no device id: keep the one we have.
     const deviceId = staffDeviceOf(req);
 
-    if (!isAllowedPushEndpoint(sub.endpoint)) {
-      throw new HttpError(400, "PUSH_ENDPOINT_INVALID", "Unsupported push endpoint");
-    }
+    assertAllowedPushEndpoint(sub.endpoint);
 
     await prisma.staffPushSubscription.upsert({
       where: { endpoint: sub.endpoint },
@@ -83,14 +70,12 @@ staffPushRouter.post(
   })
 );
 
-const UnsubscribeSchema = z.object({ endpoint: z.string().url() });
-
 staffPushRouter.post(
   "/unsubscribe",
   requireStaffAuth,
-  validate(UnsubscribeSchema),
+  validate(PushEndpointSchema),
   asyncHandler(async (req, res) => {
-    const { endpoint } = req.body as z.infer<typeof UnsubscribeSchema>;
+    const { endpoint } = req.body as z.infer<typeof PushEndpointSchema>;
     // Only the owner may remove their own subscription — don't let one staff
     // member delete another's by guessing/replaying an endpoint value.
     await prisma.staffPushSubscription

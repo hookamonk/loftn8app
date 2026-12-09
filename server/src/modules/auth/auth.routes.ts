@@ -1,19 +1,25 @@
 import { Router } from "express";
-import type { Request } from "express";
+import type { Request, Response } from "express";
 import { randomInt } from "node:crypto";
 import { z } from "zod";
 import bcrypt from "bcryptjs";
-import jwt from "jsonwebtoken";
 import { env } from "../../config/env";
-import { prisma } from "../../db/prisma";
+import { isUniqueViolation, prisma } from "../../db/prisma";
 import { asyncHandler } from "../../utils/asyncHandler";
 import { HttpError } from "../../utils/httpError";
 import { validate } from "../../middleware/validate";
-import { sendGuestOtpEmail, isEmailConfigured, missingEmailSettings } from "../../utils/mailer";
+import { assertEmailConfigured, isEmailConfigured, sendGuestOtpEmail } from "../../utils/mailer";
 import { rateLimit } from "../../middleware/rateLimit";
+import {
+  USER_COOKIE,
+  USER_TOKEN_REFRESH_AFTER_SEC,
+  findCookieUser,
+  issueUserCookie,
+} from "../../middleware/auth/userCookie";
 import { socialProvidersConfig, verifyAppleIdToken, verifyGoogleCredential, type SocialIdentity } from "./socialAuth";
-import { emitStaffEvent } from "../staff/staffEvents";
-import { clearAuthCookie, setAuthCookie } from "../../utils/cookies";
+import { normalizeEmail, passwordMatches, publicUserSelect, serializeUser, type PublicUser } from "./accountUser";
+import { bindVisitToUser, clearGuestSessionCookie } from "../../middleware/auth/guestSession";
+import { clearAuthCookie } from "../../utils/cookies";
 
 /**
  * Guest identity is an e-mail address and a password, or a Google / Apple
@@ -25,23 +31,12 @@ export const authRouter = Router();
 const OTP_TTL_MS = 10 * 60 * 1000;
 const OTP_TTL_MINUTES = Math.round(OTP_TTL_MS / 60_000);
 const OTP_MAX_ATTEMPTS = 5;
-// Guests come back every few weeks; the session slides forward on every
-// visit (see /guest/me), so a regular is practically never signed out.
-const USER_TOKEN_TTL_SEC = 60 * 60 * 24 * 180;
-const USER_TOKEN_REFRESH_AFTER_SEC = 60 * 60 * 24;
 
 // SECURITY: the raw code may only ever be handed back to the caller outside
 // production. In production a missing SMTP config must NEVER leak codes in the
 // response — otherwise anyone could request a code for any address and take
 // over the account. It fails loudly instead.
 const exposeDevCode = env.NODE_ENV !== "production";
-
-function normalizeEmail(raw?: unknown) {
-  const value = String(raw ?? "")
-    .trim()
-    .toLowerCase();
-  return value.length ? value : null;
-}
 
 function assertEmail(email: string | null) {
   if (!email) throw new HttpError(400, "EMAIL_REQUIRED", "Email is required");
@@ -52,17 +47,9 @@ function assertEmail(email: string | null) {
 }
 
 function assertEmailDeliverable() {
-  if (isEmailConfigured()) return;
-
-  if (!exposeDevCode) {
-    // Silently "succeeding" here is what makes registration look broken with no
-    // trace: the guest waits for a code that was never sent.
-    throw new HttpError(
-      503,
-      "EMAIL_NOT_CONFIGURED",
-      `Email delivery is not configured on the server (missing: ${missingEmailSettings().join(", ")})`
-    );
-  }
+  // Silently "succeeding" without SMTP is what makes registration look broken
+  // with no trace: the guest waits for a code that was never sent.
+  if (!exposeDevCode) assertEmailConfigured();
 }
 
 // ---------------------------------------------------------------------------
@@ -126,8 +113,8 @@ const passwordByIp = rateLimit({
 // ---------------------------------------------------------------------------
 // Schemas
 // ---------------------------------------------------------------------------
+// The client also sends the name; it is dropped (the code e-mail greets nobody by name).
 const RequestOtpSchema = z.object({
-  name: z.string().trim().min(1).max(120),
   email: z.string().trim().min(3).max(200),
 });
 
@@ -162,67 +149,16 @@ const ConfirmPasswordResetSchema = z.object({
   password: z.string().min(6).max(200),
 });
 
-type PublicUser = {
-  id: string;
-  name: string;
-  email: string | null;
-  phone: string | null;
-  cardNumber: string;
-  role: string;
-  privacyAcceptedAt: Date | null;
-};
-
-function serializeUser(user: PublicUser) {
-  return {
-    id: user.id,
-    name: user.name,
-    email: user.email,
-    phone: user.phone,
-    cardNumber: user.cardNumber,
-    role: user.role,
-    privacyAcceptedAt: user.privacyAcceptedAt,
-  };
-}
-
-function issueUserCookie(res: any, user: { id: string; role: string }) {
-  const token = jwt.sign({ userId: user.id, role: user.role }, env.JWT_USER_SECRET, {
-    expiresIn: USER_TOKEN_TTL_SEC,
-  });
-  setAuthCookie(res, "uid", token, USER_TOKEN_TTL_SEC);
-}
-
 /** Sign the guest in and attach the table session they already opened, if any. */
-async function completeSignIn(req: Request, res: any, user: PublicUser) {
+async function completeSignIn(req: Request, res: Response, user: PublicUser) {
   issueUserCookie(res, user);
 
   // The guest scanned the QR before registering, so a table session already
   // exists — bind it to the account now, otherwise their bill and cashback
-  // would stay anonymous.
-  await bindTableSession(req, user.id);
+  // would stay anonymous. Never fails the sign-in.
+  await bindVisitToUser(req, user.id);
 
   return { ok: true as const, user: serializeUser(user) };
-}
-
-/**
- * Attach the table session open in this browser to the signed-in guest, so
- * staff see their name at the table right away (and their bill and cashback
- * are theirs). Safe to call often: it only writes when something changes.
- */
-async function bindTableSession(req: Request, userId: string) {
-  const gsid = (req.cookies?.gsid as string | undefined) ?? undefined;
-  if (!gsid) return;
-  try {
-    const payload = jwt.verify(gsid, env.JWT_GUEST_SESSION_SECRET) as { sessionId: string };
-    const session = await prisma.guestSession.findUnique({
-      where: { id: payload.sessionId },
-      select: { id: true, userId: true, endedAt: true, table: { select: { venueId: true } } },
-    });
-    if (!session || session.endedAt || session.userId === userId) return;
-    await prisma.guestSession.update({ where: { id: session.id }, data: { userId } });
-    emitStaffEvent(session.table.venueId, { kind: "DATA_CHANGED" });
-  } catch {
-    // stale or foreign cookie — signing in still succeeds
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -277,39 +213,6 @@ async function consumeOtpOrThrow(email: string, code: string) {
   await prisma.otpCode.update({ where: { id: otp.id }, data: { usedAt: new Date() } });
 }
 
-/**
- * The password as typed now, plus the two slips phones make: a stray space at
- * the end, and the first letter capitalised (or not) by the keyboard. The
- * same leniency big sites use; it does not weaken a real password.
- */
-function passwordCandidates(raw: string) {
-  const flipFirst = (value: string) => {
-    const first = value.charAt(0);
-    const flipped = first === first.toUpperCase() ? first.toLowerCase() : first.toUpperCase();
-    return flipped + value.slice(1);
-  };
-  const out = new Set<string>([raw]);
-  const trimmed = raw.trim();
-  if (trimmed) out.add(trimmed);
-  for (const value of [raw, trimmed]) if (value) out.add(flipFirst(value));
-  return Array.from(out);
-}
-
-async function passwordMatches(raw: string, hash: string) {
-  for (const candidate of passwordCandidates(raw)) {
-    if (await bcrypt.compare(candidate, hash)) return true;
-  }
-  return false;
-}
-
-function isUniqueViolation(error: unknown) {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    (error as { code?: string }).code === "P2002"
-  );
-}
-
 // ---------------------------------------------------------------------------
 // Registration — step 1: send the code
 // ---------------------------------------------------------------------------
@@ -321,7 +224,6 @@ authRouter.post(
   asyncHandler(async (req, res) => {
     const body = req.body as z.infer<typeof RequestOtpSchema>;
     const email = assertEmail(normalizeEmail(body.email));
-    const name = body.name.trim();
 
     const existing = await prisma.user.findUnique({ where: { email }, select: { id: true } });
     if (existing) {
@@ -338,7 +240,9 @@ authRouter.post(
       return res.json({ ok: true, expiresInSec, delivery: "none", devCode: code });
     }
 
-    await sendGuestOtpEmail({ to: email, guestName: name, code, purpose: "verification", ttlMinutes: OTP_TTL_MINUTES });
+    // A fixed greeting: anyone may ask for a code to any address, so the typed
+    // name must not travel in our mail.
+    await sendGuestOtpEmail({ to: email, code, purpose: "verification", ttlMinutes: OTP_TTL_MINUTES });
     res.json({ ok: true, expiresInSec, delivery: "email" });
   })
 );
@@ -375,15 +279,7 @@ authRouter.post(
     try {
       user = await prisma.user.create({
         data: { name, email, passwordHash, privacyAcceptedAt: new Date() },
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          phone: true,
-          cardNumber: true,
-          role: true,
-          privacyAcceptedAt: true,
-        },
+        select: publicUserSelect,
       });
     } catch (error) {
       // Two devices confirming the same address at once — the unique index is
@@ -412,16 +308,7 @@ authRouter.post(
 
     const user = await prisma.user.findUnique({
       where: { email },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        phone: true,
-        cardNumber: true,
-        role: true,
-        privacyAcceptedAt: true,
-        passwordHash: true,
-      },
+      select: { ...publicUserSelect, passwordHash: true },
     });
 
     if (!user) throw new HttpError(404, "NO_ACCOUNT", "Account not found. Please register.");
@@ -487,18 +374,11 @@ authRouter.post(
     await consumeOtpOrThrow(email, body.code);
 
     const passwordHash = await bcrypt.hash(body.password, 10);
+    // A new password signs every other device out; this one gets a fresh cookie.
     const updated = await prisma.user.update({
       where: { id: user.id },
-      data: { passwordHash },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        phone: true,
-        cardNumber: true,
-        role: true,
-        privacyAcceptedAt: true,
-      },
+      data: { passwordHash, sessionVersion: { increment: 1 } },
+      select: publicUserSelect,
     });
 
     res.json(await completeSignIn(req, res, updated));
@@ -512,16 +392,6 @@ authRouter.post(
 //   2. its verified e-mail matches an account      → link it, sign in
 //   3. otherwise                                   → new account (needs consent)
 // ---------------------------------------------------------------------------
-const publicUserSelect = {
-  id: true,
-  name: true,
-  email: true,
-  phone: true,
-  cardNumber: true,
-  role: true,
-  privacyAcceptedAt: true,
-} as const;
-
 async function findBySocial(identity: SocialIdentity) {
   return identity.provider === "google"
     ? prisma.user.findUnique({ where: { googleSub: identity.sub }, select: publicUserSelect })
@@ -530,7 +400,7 @@ async function findBySocial(identity: SocialIdentity) {
 
 async function socialSignIn(
   req: Request,
-  res: any,
+  res: Response,
   identity: SocialIdentity,
   opts: { consent: boolean; name?: string }
 ) {
@@ -619,39 +489,21 @@ authRouter.post(
 authRouter.get(
   "/guest/me",
   asyncHandler(async (req, res) => {
-    const uid = (req.cookies?.uid as string | undefined) ?? undefined;
-    if (!uid) return res.json({ authenticated: false });
-
-    // Only a bad / expired token means "signed out"; a database error is a
-    // real failure and goes to the error handler (not a silent sign-out).
-    let payload: { userId: string; iat?: number };
-    try {
-      payload = jwt.verify(uid, env.JWT_USER_SECRET) as { userId: string; iat?: number };
-    } catch {
-      return res.json({ authenticated: false });
-    }
-
-    const user = await prisma.user.findUnique({
-      where: { id: payload.userId },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        phone: true,
-        cardNumber: true,
-        role: true,
-        privacyAcceptedAt: true,
-      },
-    });
-    if (!user) return res.json({ authenticated: false });
+    // Only a bad / expired / signed-out cookie means "signed out"; a database
+    // error is a real failure and goes to the error handler.
+    const found = await findCookieUser(req, (userId) =>
+      prisma.user.findUnique({ where: { id: userId }, select: publicUserSelect })
+    );
+    if (!found) return res.json({ authenticated: false });
+    const { user, token } = found;
 
     // Slide the session forward (at most once a day), so a guest who keeps
     // coming back is never signed out.
-    const ageSec = Math.floor(Date.now() / 1000) - (payload.iat ?? 0);
+    const ageSec = Math.floor(Date.now() / 1000) - token.iat;
     if (ageSec > USER_TOKEN_REFRESH_AFTER_SEC) issueUserCookie(res, user);
 
     // Signed in and sitting at a table: make sure the table knows who it is.
-    await bindTableSession(req, user.id);
+    await bindVisitToUser(req, user.id);
 
     return res.json({ authenticated: true, user: serializeUser(user) });
   })
@@ -660,8 +512,8 @@ authRouter.get(
 authRouter.post(
   "/guest/logout",
   asyncHandler(async (_req, res) => {
-    clearAuthCookie(res, "uid");
-    clearAuthCookie(res, "gsid");
+    clearAuthCookie(res, USER_COOKIE);
+    clearGuestSessionCookie(res);
     res.json({ ok: true });
   })
 );

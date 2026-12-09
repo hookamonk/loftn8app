@@ -1,5 +1,7 @@
+import type { Prisma } from "@prisma/client";
 import { prisma } from "../../db/prisma";
 import { HttpError } from "../../utils/httpError";
+import { lockOpenShift } from "./shiftCache";
 import { emitStaffEvent } from "./staffEvents";
 import { toPublicTable } from "./tableView";
 
@@ -17,7 +19,7 @@ const SEARCH_MIN = 3;
 const SEARCH_LIMIT = 10;
 
 /** "iurii@gmail.com" → "iu•••@gmail.com": enough to tell two Ivans apart, not to copy. */
-export function maskEmail(email: string | null) {
+function maskEmail(email: string | null) {
   if (!email) return null;
   const [local, domain] = email.split("@");
   if (!domain) return "•••";
@@ -25,7 +27,7 @@ export function maskEmail(email: string | null) {
 }
 
 /** "+420777123517" → "••• 517". */
-export function maskPhone(phone: string | null) {
+function maskPhone(phone: string | null) {
   if (!phone) return null;
   const digits = phone.replace(/\D/g, "");
   return digits.length >= 3 ? `••• ${digits.slice(-3)}` : "•••";
@@ -90,22 +92,38 @@ export async function searchGuests(ctx: Ctx, raw: string) {
   }));
 }
 
+/**
+ * A visit opened by the staff: under the table's row lock, then the shift's
+ * (the order every writer takes) — two taps at once open the table once, and
+ * a shift being closed never gets a visit that stays open in it.
+ */
+function underTableLock<T>(ctx: Ctx, tableId: number, run: (tx: Prisma.TransactionClient) => Promise<T>) {
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Table" WHERE id = ${tableId} FOR NO KEY UPDATE`;
+    await lockOpenShift(tx, ctx.shiftId, "Смена закрыта");
+    return run(tx);
+  }, { timeout: 15000, maxWait: 5000 });
+}
+
 /** «Открыть стол»: the guests didn't scan — the table is opened by the staff. */
 export async function openTable(ctx: Ctx, tableId: number) {
   await tableInVenue(tableId, ctx.venueId);
-  const existing = await prisma.guestSession.findFirst({
-    where: { tableId, shiftId: ctx.shiftId, endedAt: null },
-    orderBy: { startedAt: "desc" },
-    select: { id: true },
-  });
-  if (existing) return { sessionId: existing.id, opened: false };
+  const result = await underTableLock(ctx, tableId, async (tx) => {
+    const existing = await tx.guestSession.findFirst({
+      where: { tableId, shiftId: ctx.shiftId, endedAt: null },
+      orderBy: { startedAt: "desc" },
+      select: { id: true },
+    });
+    if (existing) return { sessionId: existing.id, opened: false };
 
-  const session = await prisma.guestSession.create({
-    data: { tableId, shiftId: ctx.shiftId },
-    select: { id: true },
+    const session = await tx.guestSession.create({
+      data: { tableId, shiftId: ctx.shiftId },
+      select: { id: true },
+    });
+    return { sessionId: session.id, opened: true };
   });
-  emitStaffEvent(ctx.venueId, { kind: "DATA_CHANGED" });
-  return { sessionId: session.id, opened: true };
+  if (result.opened) emitStaffEvent(ctx.venueId, { kind: "DATA_CHANGED" });
+  return result;
 }
 
 /** «+ Гость»: attach a registered guest to the table (opens it if needed). */
@@ -118,19 +136,22 @@ export async function attachGuest(ctx: Ctx, tableId: number, userId: string) {
   if (!user) throw new HttpError(404, "GUEST_NOT_FOUND", "Гость не найден");
   const name = user.name?.trim() || "Гость с аккаунтом";
 
-  // Already at this table (scanned, or attached before): nothing to add.
-  const already = await prisma.guestSession.findFirst({
-    where: { tableId, shiftId: ctx.shiftId, endedAt: null, userId },
-    select: { id: true },
-  });
-  if (already) return { sessionId: already.id, name, already: true };
+  const result = await underTableLock(ctx, tableId, async (tx) => {
+    // Already at this table (scanned, or attached before): nothing to add.
+    const already = await tx.guestSession.findFirst({
+      where: { tableId, shiftId: ctx.shiftId, endedAt: null, userId },
+      select: { id: true },
+    });
+    if (already) return { sessionId: already.id, already: true };
 
-  const session = await prisma.guestSession.create({
-    data: { tableId, shiftId: ctx.shiftId, userId, boundById: ctx.staffId, boundAt: new Date() },
-    select: { id: true },
+    const session = await tx.guestSession.create({
+      data: { tableId, shiftId: ctx.shiftId, userId, boundById: ctx.staffId, boundAt: new Date() },
+      select: { id: true },
+    });
+    return { sessionId: session.id, already: false };
   });
-  emitStaffEvent(ctx.venueId, { kind: "DATA_CHANGED" });
-  return { sessionId: session.id, name, already: false };
+  if (!result.already) emitStaffEvent(ctx.venueId, { kind: "DATA_CHANGED" });
+  return { sessionId: result.sessionId, name, already: result.already };
 }
 
 /**
@@ -139,47 +160,51 @@ export async function attachGuest(ctx: Ctx, tableId: number, userId: string) {
  */
 export async function detachGuest(ctx: Ctx, tableId: number, sessionId: string) {
   await tableInVenue(tableId, ctx.venueId);
-  const session = await prisma.guestSession.findFirst({
-    where: { id: sessionId, tableId, shiftId: ctx.shiftId, endedAt: null },
-    select: {
-      id: true,
-      boundById: true,
-      userId: true,
-      _count: {
-        select: {
-          orders: true,
-          payments: { where: { status: { in: ["PENDING", "CONFIRMED"] } } },
+  // Under the table's row lock, as every close: an order or a bill on this
+  // session at the same moment lands either before the check below (and is
+  // kept) or after it — never on a visit that has just ended.
+  await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Table" WHERE id = ${tableId} FOR NO KEY UPDATE`;
+    const session = await tx.guestSession.findFirst({
+      where: { id: sessionId, tableId, shiftId: ctx.shiftId, endedAt: null },
+      select: {
+        id: true,
+        boundById: true,
+        userId: true,
+        _count: {
+          select: {
+            orders: true,
+            payments: { where: { status: { in: ["PENDING", "CONFIRMED"] } } },
+          },
         },
       },
-    },
-  });
-  if (!session || !session.userId) throw new HttpError(404, "GUEST_NOT_FOUND", "Гость не найден за этим столом");
-  if (!session.boundById) {
-    throw new HttpError(409, "GUEST_SCANNED", "Гость сам отсканировал QR — его не отвязать");
-  }
-  if (session._count.payments > 0) {
-    throw new HttpError(409, "GUEST_HAS_BILL", "Гостю уже выставлен счёт — отвязать нельзя");
-  }
+    });
+    if (!session || !session.userId) throw new HttpError(404, "GUEST_NOT_FOUND", "Гость не найден за этим столом");
+    if (!session.boundById) {
+      throw new HttpError(409, "GUEST_SCANNED", "Гость сам отсканировал QR — его не отвязать");
+    }
+    if (session._count.payments > 0) {
+      throw new HttpError(409, "GUEST_HAS_BILL", "Гостю уже выставлен счёт — отвязать нельзя");
+    }
 
-  if (session._count.orders > 0) {
-    // The table's order hangs on this session: keep it, just without the guest.
-    await prisma.$transaction([
-      prisma.order.updateMany({
+    if (session._count.orders > 0) {
+      // The table's order hangs on this session: keep it, just without the guest.
+      await tx.order.updateMany({
         where: { sessionId: session.id, userId: session.userId },
         data: { userId: null },
-      }),
-      prisma.guestSession.update({
+      });
+      await tx.guestSession.update({
         where: { id: session.id },
         data: { userId: null, boundById: null, boundAt: null },
-      }),
-    ]);
-  } else {
-    // Nothing on it: the session goes; a mistake leaves no line in the journal.
-    await prisma.guestSession.update({
-      where: { id: session.id },
-      data: { endedAt: new Date(), boundById: null, boundAt: null },
-    });
-  }
+      });
+    } else {
+      // Nothing on it: the session goes; a mistake leaves no line in the journal.
+      await tx.guestSession.update({
+        where: { id: session.id },
+        data: { endedAt: new Date(), boundById: null, boundAt: null },
+      });
+    }
+  }, { timeout: 15000, maxWait: 5000 });
   emitStaffEvent(ctx.venueId, { kind: "DATA_CHANGED" });
   return { detached: true };
 }

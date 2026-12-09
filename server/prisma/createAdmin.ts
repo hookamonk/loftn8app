@@ -1,7 +1,6 @@
 import "dotenv/config";
 import { PrismaClient } from "@prisma/client";
-import bcrypt from "bcryptjs";
-import { ADMIN_PASSWORD_MIN_LENGTH, adminPasswordFromEnv } from "./staffAccounts";
+import { ADMIN_PASSWORD_MIN_LENGTH, adminPasswordFromEnv, upsertAdminAccount } from "./staffAccounts";
 
 /**
  * Create (or reset) the single global ADMIN account WITHOUT running the full
@@ -11,6 +10,7 @@ import { ADMIN_PASSWORD_MIN_LENGTH, adminPasswordFromEnv } from "./staffAccounts
  * Credentials come from env:
  *   STAFF_ADMIN_USERNAME (default "admin")
  *   STAFF_ADMIN_PASSWORD (required, at least 12 characters — no default)
+ * A new password logs the admin out on every device; the same one changes nothing.
  *
  * Run:  npm run admin:create   (in the server/ directory, e.g. Render Shell)
  */
@@ -35,14 +35,9 @@ async function main() {
     throw new Error("No venue found — seed venues first (npm run prisma:seed).");
   }
 
-  const passwordHash = await bcrypt.hash(password, 10);
-  await prisma.staffUser.upsert({
-    where: { username },
-    update: { role: "ADMIN", venueId: venue.id, passwordHash, isActive: true },
-    create: { role: "ADMIN", venueId: venue.id, username, passwordHash, isActive: true },
-  });
-
-  console.log(`✅ Admin ready: username="${username}" (venue #${venue.id})`);
+  const result = await upsertAdminAccount(prisma, { username, password, venueId: venue.id });
+  const passwordNote = result.created ? "created" : result.passwordChanged ? "new password" : "password unchanged";
+  console.log(`✅ Admin ready: username="${username}" (venue #${venue.id}, ${passwordNote})`);
 }
 
 main()

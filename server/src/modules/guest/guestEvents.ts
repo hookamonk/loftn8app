@@ -8,13 +8,21 @@ import type { Response } from "express";
  * instant updates with no page reload, polling stays only as a fallback.
  */
 
-type Client = { id: number; tableId: number; res: Response };
+type Client = { tableId: number; sessionId: string; res: Response };
 
 const clientsByTable = new Map<number, Set<Client>>();
-let nextClientId = 1;
+/** Each visit's open streams, oldest first. */
+const clientsBySession = new Map<string, Client[]>();
 let heartbeat: NodeJS.Timeout | null = null;
 
 const HEARTBEAT_MS = 25_000;
+// A guest has the app open in a tab or two. More streams of one visit are
+// dead connections the network has not reported yet (a phone that went to
+// sleep), or someone opening them on purpose: the oldest one is closed.
+const MAX_STREAMS_PER_SESSION = 4;
+// A closed stream's browser waits this long before it reconnects, so a guest
+// with more tabs than that does not make them take turns every few seconds.
+const CLOSED_STREAM_RETRY_MS = 60_000;
 
 function ensureHeartbeat() {
   if (heartbeat) return;
@@ -32,10 +40,24 @@ function ensureHeartbeat() {
   heartbeat.unref?.();
 }
 
-export function addGuestClient(tableId: number, res: Response): () => void {
+function removeClient(client: Client) {
+  const set = clientsByTable.get(client.tableId);
+  if (set) {
+    set.delete(client);
+    if (set.size === 0) clientsByTable.delete(client.tableId);
+  }
+  const own = clientsBySession.get(client.sessionId);
+  if (own) {
+    const index = own.indexOf(client);
+    if (index >= 0) own.splice(index, 1);
+    if (own.length === 0) clientsBySession.delete(client.sessionId);
+  }
+}
+
+export function addGuestClient(tableId: number, sessionId: string, res: Response): () => void {
   ensureHeartbeat();
 
-  const client: Client = { id: nextClientId++, tableId, res };
+  const client: Client = { tableId, sessionId, res };
   let set = clientsByTable.get(tableId);
   if (!set) {
     set = new Set();
@@ -43,12 +65,21 @@ export function addGuestClient(tableId: number, res: Response): () => void {
   }
   set.add(client);
 
-  return () => {
-    const current = clientsByTable.get(tableId);
-    if (!current) return;
-    current.delete(client);
-    if (current.size === 0) clientsByTable.delete(tableId);
-  };
+  const own = clientsBySession.get(sessionId) ?? [];
+  own.push(client);
+  clientsBySession.set(sessionId, own);
+  while (own.length > MAX_STREAMS_PER_SESSION) {
+    const oldest = own[0];
+    removeClient(oldest);
+    try {
+      oldest.res.write(`retry: ${CLOSED_STREAM_RETRY_MS}\n\n`);
+      oldest.res.end();
+    } catch {
+      // already gone
+    }
+  }
+
+  return () => removeClient(client);
 }
 
 /**

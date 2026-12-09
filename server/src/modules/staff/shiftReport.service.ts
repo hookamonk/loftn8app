@@ -3,6 +3,7 @@ import { prisma } from "../../db/prisma";
 import { HttpError } from "../../utils/httpError";
 import { venueNameBySlug, venueShortNameBySlug } from "../../config/venues";
 import { paidQtyByOrderItemId } from "../payments/paymentAllocation";
+import { needsAccept } from "./roles";
 import { toPublicTable } from "./tableView";
 
 /**
@@ -35,8 +36,8 @@ type MethodTotals = { count: number; amountCzk: number; tipCzk: number; totalCzk
  * open. A closed shift with no closing time recorded must never swallow the
  * payments of the shifts after it, so its window ends where it began.
  */
-function shiftEnd(shift: { status: "OPEN" | "CLOSED"; openedAt: Date; closedAt: Date | null }) {
-  return shift.closedAt ?? (shift.status === "OPEN" ? new Date() : shift.openedAt);
+function shiftEnd(shift: { status: "OPEN" | "CLOSED"; openedAt: Date; closedAt: Date | null }, now = new Date()) {
+  return shift.closedAt ?? (shift.status === "OPEN" ? now : shift.openedAt);
 }
 
 function emptyTotals(): MethodTotals {
@@ -101,7 +102,8 @@ export async function buildShiftReport(shiftId: string) {
     }),
     prisma.orderItemCancellation.findMany({
       where: { order: { session: { shiftId: shift.id } } },
-      orderBy: { createdAt: "asc" },
+      // One «Удалить» writes its lines at the same moment: the id keeps them in order.
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
       select: {
         id: true,
         createdAt: true,
@@ -206,11 +208,17 @@ export async function buildShiftReport(shiftId: string) {
       itemsQty: lines.reduce((sum, item) => sum + item.qty, 0),
       totalCzk: lines.reduce((sum, item) => sum + item.totalCzk, 0),
       tickets: own.length,
-      // Seconds from "sent" to accepted / ready / handed to the guest.
-      avgAcceptSec: average(own.map((t) => secondsBetween(t.createdAt, t.acceptedAt))),
+      // Seconds from "sent" to accepted / ready / handed to the guest. Since
+      // «Готово» puts it on its way, ready and served are the same moment;
+      // shifts before that kept them apart.
+      // Only where «Принять» exists (the kitchen): at the bar and the hookahs
+      // a ticket is taken the moment it comes.
+      avgAcceptSec: needsAccept(station) ? average(own.map((t) => secondsBetween(t.createdAt, t.acceptedAt))) : null,
       avgReadySec: average(own.map((t) => secondsBetween(t.createdAt, t.readyAt))),
       avgServedSec: average(own.map((t) => secondsBetween(t.createdAt, t.servedAt))),
-      notFinished: own.filter((t) => t.status !== "SERVED").length,
+      // Still being made at the end (READY of older shifts was made — it only
+      // waited for «Выдано»).
+      notFinished: own.filter((t) => t.status === "NEW" || t.status === "ACCEPTED").length,
     };
   }).filter((row) => row.tickets > 0 || row.itemsQty > 0);
 
@@ -275,7 +283,7 @@ export async function buildShiftReport(shiftId: string) {
     payments: confirmations.map((c) => ({
       id: c.id,
       at: c.createdAt,
-      table: c.paymentRequest.table ? toPublicTable(c.paymentRequest.table).code : null,
+      table: toPublicTable(c.paymentRequest.table).code,
       method: c.method,
       billTotalCzk: c.billTotalCzk,
       cashbackCzk: c.loyaltyAppliedCzk,
@@ -295,28 +303,35 @@ export async function listShiftSummaries(venueIds: number[], limit: number) {
     take: limit,
     select: { id: true, venueId: true, status: true, openedAt: true, closedAt: true, venue: { select: { slug: true } } },
   });
+  if (shifts.length === 0) return [];
 
-  return Promise.all(
-    shifts.map(async (shift) => {
-      const groups = await prisma.paymentConfirmation.groupBy({
-        by: ["method"],
-        where: { venueId: shift.venueId, createdAt: { gte: shift.openedAt, lte: shiftEnd(shift) } },
-        _sum: { amountCzk: true, tipCzk: true },
-      });
-      const sum = (method: PaymentMethod) => groups.find((g) => g.method === method)?._sum ?? null;
-      const card = (sum("CARD")?.amountCzk ?? 0) + (sum("CARD")?.tipCzk ?? 0);
-      const cash = (sum("CASH")?.amountCzk ?? 0) + (sum("CASH")?.tipCzk ?? 0);
+  // The payments of all the listed shifts in one read (only what falls in
+  // their windows — the same window as the report, see shiftEnd), then
+  // summed per shift.
+  const now = new Date();
+  const windows = shifts.map((shift) => ({ shift, from: shift.openedAt, until: shiftEnd(shift, now) }));
+  const payments = await prisma.paymentConfirmation.findMany({
+    where: {
+      OR: windows.map(({ shift, from, until }) => ({ venueId: shift.venueId, createdAt: { gte: from, lte: until } })),
+    },
+    select: { venueId: true, createdAt: true, method: true, amountCzk: true, tipCzk: true },
+  });
 
-      return {
-        id: shift.id,
-        status: shift.status,
-        venueShortName: venueShortNameBySlug(shift.venue.slug),
-        openedAt: shift.openedAt,
-        closedAt: shift.status === "OPEN" ? null : shiftEnd(shift),
-        cardCzk: card,
-        cashCzk: cash,
-        totalCzk: card + cash,
-      };
-    })
-  );
+  return windows.map(({ shift, from, until }) => {
+    const sums: Record<PaymentMethod, number> = { CARD: 0, CASH: 0 };
+    for (const payment of payments) {
+      if (payment.venueId !== shift.venueId || payment.createdAt < from || payment.createdAt > until) continue;
+      sums[payment.method] += payment.amountCzk + payment.tipCzk;
+    }
+    return {
+      id: shift.id,
+      status: shift.status,
+      venueShortName: venueShortNameBySlug(shift.venue.slug),
+      openedAt: shift.openedAt,
+      closedAt: shift.status === "OPEN" ? null : until,
+      cardCzk: sums.CARD,
+      cashCzk: sums.CASH,
+      totalCzk: sums.CARD + sums.CASH,
+    };
+  });
 }

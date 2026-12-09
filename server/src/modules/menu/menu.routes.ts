@@ -1,8 +1,8 @@
 import { Router } from "express";
 import { prisma } from "../../db/prisma";
 import { asyncHandler } from "../../utils/asyncHandler";
-import { publicVenueSlug, resolveVenueSlug, venueNameBySlug } from "../../config/venues";
-import { findActiveVenue } from "../../utils/venue";
+import { publicVenueSlug, venueNameBySlug } from "../../config/venues";
+import { requireActiveVenue } from "../../utils/venue";
 import { HttpError } from "../../utils/httpError";
 
 export const menuRouter = Router();
@@ -27,6 +27,8 @@ type MenuPayload = {
       imageUrl: string | null;
       /** Staff menu only: the station that makes it when not its category's. */
       station?: string | null;
+      /** Staff menu only: the Russian name the waiters' search knows it by. */
+      nameRu?: string | null;
     }>;
   }>;
 };
@@ -69,18 +71,6 @@ export function invalidateMenuCache(venueId: number) {
   menuCache.delete(cacheKey(venueId, "staff"));
 }
 
-async function resolveVenue(rawVenueSlug?: string | null) {
-  const requestedVenue = resolveVenueSlug(rawVenueSlug);
-  if (!requestedVenue) {
-    throw new HttpError(404, "VENUE_NOT_FOUND", "Venue not found");
-  }
-
-  const existing = await findActiveVenue(rawVenueSlug);
-  if (existing) return existing;
-
-  throw new HttpError(404, "VENUE_NOT_FOUND", "Venue not found");
-}
-
 async function menuFor(venue: { id: number; slug: string }, audience: MenuAudience): Promise<MenuPayload> {
   const now = Date.now();
   const key = cacheKey(venue.id, audience);
@@ -104,7 +94,8 @@ async function menuFor(venue: { id: number; slug: string }, audience: MenuAudien
 
   const payload: MenuPayload = {
     venue: { id: venue.id, name: venueNameBySlug(venue.slug), slug: publicVenueSlug(venue.slug) },
-    categories: categories.map((c) => ({
+    // A category of staff-only items (take-away) is empty for guests.
+    categories: categories.filter((c) => audience === "staff" || c.items.length > 0).map((c) => ({
       id: c.id,
       name: c.name,
       nameCs: c.nameCs ?? null,
@@ -118,7 +109,7 @@ async function menuFor(venue: { id: number; slug: string }, audience: MenuAudien
         descriptionCs: i.descriptionCs ?? null,
         priceCzk: i.priceCzk,
         imageUrl: sanitizeImageUrl(i.imageUrl),
-        ...(audience === "staff" ? { station: i.station ?? null } : {}),
+        ...(audience === "staff" ? { station: i.station ?? null, nameRu: i.nameRu ?? null } : {}),
       })),
     })),
   };
@@ -139,10 +130,7 @@ export async function staffMenu(venueId: number) {
 menuRouter.get(
   "/",
   asyncHandler(async (req, res) => {
-    const requestedVenueSlug = String(req.headers["x-venue-slug"] ?? req.query?.venueSlug ?? "").trim();
-    const venue = await resolveVenue(requestedVenueSlug);
-    const payload = await menuFor(venue, "guest");
-    res.setHeader("Cache-Control", "private, max-age=15, stale-while-revalidate=30");
-    res.json(payload);
+    const venue = await requireActiveVenue(String(req.headers["x-venue-slug"] ?? req.query?.venueSlug ?? ""));
+    res.json(await menuFor(venue, "guest"));
   })
 );

@@ -4,7 +4,7 @@ import { HttpError } from "../../utils/httpError";
 import { publicVenueSlug } from "../../config/venues";
 import { emitStaffEvent } from "./staffEvents";
 import { pushToVenueRoles } from "./push.service";
-import { isStationRole, stationSectionsOfRole } from "./roles";
+import { STATION_CALL_ALERT_ROLES, answersStationCalls, isStationRole, stationSectionsOfRole } from "./roles";
 
 /**
  * «Позвать официанта» from a station tablet (kitchen, bar). Every waiter and the
@@ -13,13 +13,12 @@ import { isStationRole, stationSectionsOfRole } from "./roles";
  * station sees that someone is coming.
  */
 
-export const CALLED_BY: Record<MenuSection, { who: string; where: string }> = {
+const CALLED_BY: Record<MenuSection, { who: string; where: string }> = {
   DISHES: { who: "Кухня", where: "на кухню" },
   DRINKS: { who: "Бар", where: "к бару" },
   HOOKAH: { who: "Кальянная", where: "в кальянную" },
 };
 
-const ANSWER_ROLES: StaffRole[] = ["WAITER", "MANAGER"];
 // A second tap within this time is the same call (a double tap, not a new one).
 const SAME_CALL_MS = 10_000;
 // How long the station keeps showing «Официант идёт».
@@ -50,24 +49,23 @@ export async function callWaiter(ctx: { venueId: number; shiftId: string; staffI
       select: { id: true, createdAt: true, ackedAt: true },
     });
     if (last && !last.ackedAt && Date.now() - last.createdAt.getTime() < SAME_CALL_MS) {
-      return { same: true as const, id: last.id };
+      return { same: true, id: last.id };
     }
 
     const created = await tx.stationCall.create({
       data: { venueId: ctx.venueId, shiftId: ctx.shiftId, station, createdById: ctx.staffId },
       select: { id: true },
     });
-    return { same: false as const, id: created.id, repeated: !!last && !last.ackedAt };
+    return { same: false, id: created.id };
   });
-  if (outcome.same) return { id: outcome.id, repeated: false };
-  const call = { id: outcome.id };
+  if (outcome.same) return { id: outcome.id };
 
   const venue = await prisma.venue.findUnique({ where: { id: ctx.venueId }, select: { slug: true } });
   const { who, where } = CALLED_BY[station];
-  const tag = stationCallTag(call.id);
-  emitStaffEvent(ctx.venueId, { kind: "CALL_CREATED", tableCode: who, tag, roles: ANSWER_ROLES });
+  const tag = stationCallTag(outcome.id);
+  emitStaffEvent(ctx.venueId, { kind: "CALL_CREATED", tableCode: who, tag, roles: STATION_CALL_ALERT_ROLES });
   emitStaffEvent(ctx.venueId, { kind: "DATA_CHANGED" });
-  void pushToVenueRoles(ctx.venueId, ANSWER_ROLES, {
+  void pushToVenueRoles(ctx.venueId, STATION_CALL_ALERT_ROLES, {
     kind: "CALL_CREATED",
     title: `${who} зовёт официанта`,
     body: `Подойдите ${where}`,
@@ -80,7 +78,7 @@ export async function callWaiter(ctx: { venueId: number; shiftId: string; staffI
     vibrate: [320, 140, 320, 140, 420],
   }).catch((e) => console.warn("push station call failed", e));
 
-  return { id: call.id, repeated: outcome.repeated };
+  return { id: outcome.id };
 }
 
 /** What the station shows on its button: called and waiting / someone is coming. */
@@ -130,13 +128,14 @@ export async function openStationCalls(venueId: number, shiftId: string) {
 
 /** «Иду»: closes the station's open calls for everybody. */
 export async function ackStationCalls(ctx: { venueId: number; shiftId: string; staffId: string; role: StaffRole }, station: MenuSection) {
-  if (!ANSWER_ROLES.includes(ctx.role) && ctx.role !== "ADMIN") {
+  if (!answersStationCalls(ctx.role)) {
     throw new HttpError(403, "FORBIDDEN", "Только официант или менеджер");
   }
   const closed = await prisma.stationCall.updateMany({
     where: { venueId: ctx.venueId, shiftId: ctx.shiftId, station, ackedAt: null },
     data: { ackedAt: new Date(), ackedById: ctx.staffId },
   });
-  emitStaffEvent(ctx.venueId, { kind: "DATA_CHANGED" });
+  // Nothing was open (another phone was faster): no screen needs a refresh.
+  if (closed.count > 0) emitStaffEvent(ctx.venueId, { kind: "DATA_CHANGED" });
   return { closed: closed.count };
 }

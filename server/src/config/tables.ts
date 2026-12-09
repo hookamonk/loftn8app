@@ -1,6 +1,6 @@
 import { normalizeVenueSlug } from "./venues";
 
-export type BranchTable = {
+type BranchTable = {
 	displayName: string;
 	slug: string;
 	legacyCode?: string;

@@ -102,8 +102,7 @@ staffAdminRouter.get(
       anonymousGuestSessionsCount,
       ordersCount,
       callsCount,
-      paymentsCount,
-      revenueAgg,
+      payments,
     ] = await Promise.all([
       prisma.user.count({
         where: {
@@ -134,11 +133,9 @@ staffAdminRouter.get(
       prisma.staffCall.count({
         where: { ...dateWhere("createdAt", from), table: { venueId: { in: venueIds } } },
       }),
-      prisma.paymentConfirmation.count({
-        where: { ...dateWhere("createdAt", from), venueId: { in: venueIds } },
-      }),
       prisma.paymentConfirmation.aggregate({
         where: { ...dateWhere("createdAt", from), venueId: { in: venueIds } },
+        _count: { _all: true },
         _sum: { amountCzk: true, tipCzk: true },
       }),
     ]);
@@ -181,10 +178,10 @@ staffAdminRouter.get(
         anonymousGuestSessionsCount,
         ordersCount,
         callsCount,
-        paymentsCount,
-        totalRevenueCzk: revenueAgg._sum.amountCzk ?? 0,
+        paymentsCount: payments._count._all,
+        totalRevenueCzk: payments._sum.amountCzk ?? 0,
         // Tips are reported separately and never mixed into revenue.
-        totalTipsCzk: revenueAgg._sum.tipCzk ?? 0,
+        totalTipsCzk: payments._sum.tipCzk ?? 0,
         byVenue,
       },
     });
@@ -192,6 +189,8 @@ staffAdminRouter.get(
 );
 
 // ЗАРЕГИСТРИРОВАННЫЕ ГОСТИ + их доступный кэшбэк по выбранной точке (или всем).
+const USERS_LIMIT = 500;
+
 staffAdminRouter.get(
   "/users",
   asyncHandler(async (req, res) => {
@@ -199,11 +198,22 @@ staffAdminRouter.get(
     const range = getRangeKey(req.query.range);
     const from = getDateFromRange(range);
     const venueIds = scope.venueIds;
+    // Searched here, not in the browser: the list holds only the newest guests.
+    const q = typeof req.query.q === "string" ? req.query.q.trim().slice(0, 100) : "";
 
-    const users = await prisma.user.findMany({
+    const found = await prisma.user.findMany({
       where: {
         ...dateWhere("createdAt", from),
         sessions: { some: { table: { venueId: { in: venueIds } } } },
+        ...(q
+          ? {
+              OR: [
+                { name: { contains: q, mode: "insensitive" as const } },
+                { email: { contains: q, mode: "insensitive" as const } },
+                { phone: { contains: q, mode: "insensitive" as const } },
+              ],
+            }
+          : {}),
       },
       orderBy: { createdAt: "desc" },
       select: {
@@ -215,8 +225,11 @@ staffAdminRouter.get(
         privacyAcceptedAt: true,
         createdAt: true,
       },
-      take: 500,
+      // One more than shown: whether the list was cut off.
+      take: USERS_LIMIT + 1,
     });
+    const limited = found.length > USERS_LIMIT;
+    const users = limited ? found.slice(0, USERS_LIMIT) : found;
 
     // Available cashback ("бонусы") per user across the selected venue(s). One
     // query for the whole page, summarized in memory to stay a single round-trip.
@@ -250,7 +263,7 @@ staffAdminRouter.get(
       };
     });
 
-    res.json({ ok: true, users: usersWithBonuses });
+    res.json({ ok: true, users: usersWithBonuses, limited });
   })
 );
 
@@ -278,6 +291,8 @@ const CashbackAdjustSchema = z.object({
   action: z.enum(["credit", "debit"]),
   amountCzk: z.number().int().min(1).max(CASHBACK_ADJUST_MAX_CZK),
   reason: z.string().trim().max(200).optional(),
+  // One id per operation, the same on a retry: applied once (see cashbackAdjust.service).
+  clientOpId: z.string().trim().min(8).max(64).optional(),
 });
 
 staffAdminRouter.post(
@@ -293,6 +308,7 @@ staffAdminRouter.post(
       action: body.action,
       amountCzk: body.amountCzk,
       reason: body.reason,
+      clientOpId: body.clientOpId,
     });
     res.json({ ok: true, venue: { slug: venue.slug, name: venue.name }, ...data });
   })

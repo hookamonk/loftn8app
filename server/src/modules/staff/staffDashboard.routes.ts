@@ -5,17 +5,21 @@ import { asyncHandler } from "../../utils/asyncHandler";
 import { HttpError } from "../../utils/httpError";
 import { validate } from "../../middleware/validate";
 import { requireStaffAuth } from "./staff.middleware";
-import { CASHBACK_PERCENT, effectiveAvailableAt, nextPragueMidnight, summarizeLoyalty } from "../../utils/loyalty";
+import { cashbackFor, lockCashback, nextPragueMidnight, spendCashback, summarizeLoyalty } from "../../utils/loyalty";
 import { callAlertKind, notifyPaymentRequested } from "../staff/push.service";
+import { parsePaymentItemsJson } from "../payments/paymentAllocation";
 import {
-  paidQtyByOrderItemId,
-  parsePaymentItemsJson,
-  unpaidLines,
-} from "../payments/paymentAllocation";
-import { getOpenShiftOrThrow } from "./shiftCache";
+  findPendingBill,
+  loadTableBill,
+  pendingBillWhere,
+  staleBillLines,
+  writePendingBill,
+} from "../payments/billLines";
+import { getOpenShiftOrThrow, lockOpenShift } from "./shiftCache";
 import { addStaffClient, emitStaffEvent } from "./staffEvents";
 import { cleanDeviceId, staffDeviceOf } from "./staffDevice";
 import { upsertOpenTableOrder } from "./openOrder";
+import { runOnce } from "./sentOnce";
 import { staffMenu } from "../menu/menu.routes";
 import { attachGuest, cardTail, detachGuest, openTable, searchGuests } from "./tableGuests.service";
 import { ackStationCalls, openStationCalls, stationCallTag } from "./stationCalls.service";
@@ -27,18 +31,17 @@ import {
   notifyGuestsBillIssued,
   notifyGuestsOrderCreated,
 } from "../guest/guestPush.service";
+import { expireGuestSessionIfInactiveAfterPayment } from "../guest/sessionExpiry";
+import type { Prisma, CallType, MenuSection, StaffRole } from "@prisma/client";
 import {
-  expireGuestSessionIfInactiveAfterPayment,
-  getGuestSessionClosureState,
-} from "../guest/sessionExpiry";
-import type { Prisma, CallType, MenuSection, OrderStatus, PaymentStatus, StaffRole } from "@prisma/client";
-import {
+  STATION_CALL_ALERT_ROLES,
+  answersStationCalls,
   callTypesForRole,
   canHandlePayments,
   canPrepare,
   canTakeOrderRequests,
   canWorkTables,
-  deliverRolesFor,
+  carryRolesFor,
   orderSectionsForRole,
   ticketSectionsForRole,
 } from "./roles";
@@ -50,11 +53,12 @@ import {
   announceOrderStatus,
   cancelOrderLine,
   createStationTickets,
+  doneVisibleSince,
+  justReady,
   notifyTicketsCreated,
   readyTag,
   refreshOrderStatus,
-  ticketCountsForRole,
-  toCarryOut,
+  ticketsToAccept,
 } from "./tickets.service";
 
 export const staffDashboardRouter = Router();
@@ -106,28 +110,21 @@ function isOrderRequestCall(call: { type: CallType }) {
 }
 
 /**
- * Everything this role was alerted about that is still waiting: new calls and
- * order requests, bills to take, tickets to accept, tickets to carry out.
- * Tags and kinds are exactly those of the live alert and the push, so a
- * screen that missed both (connection dropped, push lost) still beeps once
- * from its regular summary refresh — and never twice.
+ * Everything waiting for this role: new calls and order requests, bills to
+ * take, tickets to accept, tickets just made to carry out, station calls. At
+ * most OPEN_ALERTS_LIMIT of each — the summary badges count these lists.
  */
-type OpenAlert = { tag: string; kind: string; tableCode: string; station?: MenuSection | null };
 const OPEN_ALERTS_LIMIT = 60;
 
-async function openAlertsForRole(
-  venueId: number,
-  shift: { id: string; openedAt: Date },
-  role: StaffRole
-): Promise<OpenAlert[]> {
+async function openWorkForRole(venueId: number, shift: { id: string }, role: StaffRole) {
   const types = callTypesForRole(role);
   const sections = ticketSectionsForRole(role);
   const toAccept = sections.filter((section) => canPrepare(role, section));
-  const toDeliver = sections.filter((section) => deliverRolesFor(section).includes(role));
+  const toCarry = sections.filter((section) => carryRolesFor(section).includes(role));
+  const readySince = doneVisibleSince();
   const table = { select: { code: true, label: true } } as const;
   const newest = { createdAt: "desc" } as const;
 
-  const answersStations = role === "WAITER" || role === "MANAGER";
   const [requests, calls, payments, newTickets, readyTickets, stationCalls] = await Promise.all([
     canTakeOrderRequests(role)
       ? prisma.staffCall.findMany({
@@ -166,35 +163,46 @@ async function openAlertsForRole(
           take: OPEN_ALERTS_LIMIT,
         })
       : Promise.resolve([]),
-    toDeliver.length
+    toCarry.length
       ? prisma.stationTicket.findMany({
-          where: { venueId, shiftId: shift.id, station: { in: toDeliver }, ...toCarryOut },
+          where: { venueId, shiftId: shift.id, station: { in: toCarry }, ...justReady(readySince) },
           select: {
             id: true,
             station: true,
             byReadiness: true,
             table,
-            // «По готовности»: the latest batch of dishes still to carry out.
-            items: { where: { readyAt: { not: null }, servedAt: null }, select: { readyAt: true } },
+            // «По готовности»: the latest batch of dishes just made.
+            items: { where: { readyAt: { gte: readySince } }, select: { readyAt: true } },
           },
           orderBy: newest,
           take: OPEN_ALERTS_LIMIT,
         })
       : Promise.resolve([]),
-    answersStations ? openStationCalls(venueId, shift.id) : Promise.resolve([]),
+    answersStationCalls(role) ? openStationCalls(venueId, shift.id) : Promise.resolve([]),
   ]);
+  return { requests, calls, payments, newTickets, readyTickets, stationCalls };
+}
 
+/**
+ * What the role was alerted about and that still waits. Tags and kinds are
+ * exactly those of the live alert and the push, so a screen that missed both
+ * (connection dropped, push lost) still beeps once from its regular summary
+ * refresh — and never twice.
+ */
+type OpenAlert = { tag: string; kind: string; tableCode: string; station?: MenuSection | null };
+
+function openAlerts(role: StaffRole, work: Awaited<ReturnType<typeof openWorkForRole>>): OpenAlert[] {
   const code = (t: { code: string; label: string | null }) => toPublicTable(t).code;
   return [
-    ...[...requests, ...calls].map((call) => ({
+    ...[...work.requests, ...work.calls].map((call) => ({
       tag: `call_new:${call.id}`,
       kind: callAlertKind(call.type, call.message),
       tableCode: code(call.table),
       station: call.type === "HOOKAH" ? ("HOOKAH" as const) : null,
     })),
-    ...payments.map((pr) => ({ tag: `payment_pending:${pr.id}`, kind: "PAYMENT_REQUESTED", tableCode: code(pr.table) })),
-    ...newTickets.map((t) => ({ tag: `ticket:${t.id}`, kind: "TICKET_NEW", tableCode: code(t.table), station: t.station })),
-    ...readyTickets.map((t) => {
+    ...work.payments.map((pr) => ({ tag: `payment_pending:${pr.id}`, kind: "PAYMENT_REQUESTED", tableCode: code(pr.table) })),
+    ...work.newTickets.map((t) => ({ tag: `ticket:${t.id}`, kind: "TICKET_NEW", tableCode: code(t.table), station: t.station })),
+    ...work.readyTickets.map((t) => {
       const latest = t.items.reduce<Date | null>(
         (max, item) => (item.readyAt && (!max || item.readyAt > max) ? item.readyAt : max),
         null
@@ -206,8 +214,12 @@ async function openAlertsForRole(
         station: t.station,
       };
     }),
-    // «Кухня / Бар зовёт официанта».
-    ...stationCalls.map((call) => ({ tag: stationCallTag(call.lastId), kind: "CALL_CREATED", tableCode: call.who })),
+    // «Кухня / Бар зовёт официанта» (the admin answers it but is never alerted).
+    ...(STATION_CALL_ALERT_ROLES.includes(role) ? work.stationCalls : []).map((call) => ({
+      tag: stationCallTag(call.lastId),
+      kind: "CALL_CREATED",
+      tableCode: call.who,
+    })),
   ];
 }
 
@@ -216,6 +228,16 @@ function forbidStations(role: StaffRole) {
     throw new HttpError(403, "FORBIDDEN", "Недоступно для этого аккаунта");
   }
 }
+
+/** Bills, closing a table, attaching guests: waiter, manager, admin. */
+function requirePayments(role: StaffRole) {
+  if (!canHandlePayments(role)) {
+    throw new HttpError(403, "FORBIDDEN", "Только официант или менеджер");
+  }
+}
+
+const SHIFT_CLOSED_TEXT = "Смена закрыта";
+const BILL_CHANGED_TEXT = "Счёт изменился — обновите стол";
 
 /** Names of the signed-in guests at a table, newest first, each once. */
 function guestNames(sessions: Array<{ user: { id: string; name: string } | null }>) {
@@ -230,61 +252,27 @@ function guestNames(sessions: Array<{ user: { id: string; name: string } | null 
   return names;
 }
 
-function disconnectBlockedReason() {
-  return "Сессию можно закрыть только после полной оплаты счета.";
-}
-
-type PayableTableItem = {
-  orderId: string;
-  orderItemId: string;
-  menuItemId: number;
-  name: string;
-  /** Czech name for the guest app (bill snapshots carry it). */
-  nameCs: string | null;
-  /** «0,5L» / «0,33L»: the same drink in two sizes under one name. */
-  portion: string | null;
-  qty: number;
-  unitPriceCzk: number;
-  totalCzk: number;
-  comment?: string;
-};
-
-function buildPayableTableItems(params: {
-  orders: Array<{
-    id: string;
-    createdAt: Date;
-    status: OrderStatus;
-    items: Array<{
-      id: string;
-      qty: number;
-      priceCzk: number;
-      comment: string | null;
-      menuItem: { id: number; name: string; nameCs?: string | null; description?: string | null };
-    }>;
-  }>;
-  payments: Array<{
-    status: PaymentStatus;
-    createdAt: Date;
-    confirmedAt: Date | null;
-    itemsJson: Prisma.JsonValue | null;
-    confirmation: {
-      itemsJson: Prisma.JsonValue | null;
-      createdAt: Date;
-    } | null;
-  }>;
-}): PayableTableItem[] {
-  return unpaidLines(params.orders, params.payments).map(({ order, item, qty }) => ({
+/** The lines still owed, as the table screen lists them and a bill snapshots them. */
+function payableItemsOf(lines: Awaited<ReturnType<typeof loadTableBill>>["lines"]) {
+  return lines.map(({ order, item, qty }) => ({
     orderId: order.id,
     orderItemId: item.id,
     menuItemId: item.menuItem.id,
     name: item.menuItem.name,
+    // Czech name for the guest app (bill snapshots carry it).
     nameCs: item.menuItem.nameCs ?? null,
+    // «0,5L» / «0,33L»: the same drink in two sizes under one name.
     portion: portionOf(item.menuItem.description),
     qty,
     unitPriceCzk: item.priceCzk,
     totalCzk: qty * item.priceCzk,
     comment: item.comment ?? undefined,
   }));
+}
+
+/** A bill's total; an old bill without a stored total is the sum of its lines. */
+function billTotalOf(bill: { billTotalCzk: number; itemsJson: Prisma.JsonValue }) {
+  return bill.billTotalCzk || parsePaymentItemsJson(bill.itemsJson).reduce((sum, item) => sum + item.totalCzk, 0);
 }
 
 /**
@@ -294,74 +282,12 @@ function buildPayableTableItems(params: {
  * so the amount confirmed is exactly the amount the waiter was shown.
  */
 function billDue(params: { billTotalCzk: number; useLoyalty: boolean; availableCashbackCzk: number; tipCzk: number }) {
-  const loyaltyAppliedCzk = params.useLoyalty
-    ? Math.min(params.availableCashbackCzk, Math.max(params.billTotalCzk, 0))
-    : 0;
-  const amountCzk = Math.max(params.billTotalCzk - loyaltyAppliedCzk, 0);
-  return { loyaltyAppliedCzk, amountCzk, dueCzk: amountCzk + params.tipCzk };
-}
-
-async function getActiveTableSessionOrThrow(params: {
-  tableId: number;
-  venueId: number;
-  shiftId: string;
-}) {
-  const session = await prisma.guestSession.findFirst({
-    where: {
-      tableId: params.tableId,
-      endedAt: null,
-      shiftId: params.shiftId,
-      table: { venueId: params.venueId },
-    },
-    orderBy: { startedAt: "desc" },
-    select: {
-      id: true,
-      tableId: true,
-      userId: true,
-      shiftId: true,
-      startedAt: true,
-      endedAt: true,
-      table: {
-        select: {
-          id: true,
-          code: true,
-          label: true,
-          venueId: true,
-        },
-      },
-      user: {
-        select: {
-          id: true,
-          name: true,
-        },
-      },
-    },
-  });
-
-  if (!session) {
-    throw new HttpError(404, "TABLE_SESSION_NOT_FOUND", "Active table session not found");
-  }
-
-  const expiry = await expireGuestSessionIfInactiveAfterPayment(session.id, {
-    id: session.id,
-    endedAt: session.endedAt,
-    startedAt: session.startedAt,
-  });
-  if (expiry.expired) {
-    throw new HttpError(404, "TABLE_SESSION_NOT_FOUND", "Active table session not found");
-  }
-
-  return session;
-}
-
-/**
- * The table's open order for this shift (an add-on is appended to it), or a
- * new one. Lines are added afterwards by createStationTickets, one ticket per
- * station, and the status is then derived from those tickets.
- */
-
-async function getActiveShiftOrThrow(venueId: number) {
-  return getOpenShiftOrThrow(venueId);
+  const billTotalCzk = params.billTotalCzk;
+  const loyaltyAppliedCzk = params.useLoyalty ? Math.min(params.availableCashbackCzk, Math.max(billTotalCzk, 0)) : 0;
+  const amountCzk = Math.max(billTotalCzk - loyaltyAppliedCzk, 0);
+  // The tip rides on top: never part of amountCzk (cashback base, revenue).
+  const tipCzk = Math.max(params.tipCzk, 0);
+  return { billTotalCzk, loyaltyAppliedCzk, amountCzk, tipCzk, dueCzk: amountCzk + tipCzk };
 }
 
 // summary
@@ -370,44 +296,11 @@ staffDashboardRouter.get(
   asyncHandler(async (req, res) => {
     const venueId = req.staff!.venueId;
     const role = req.staff!.role;
-    const types = callTypesForRole(role);
 
-    const shift = await getActiveShiftOrThrow(venueId);
-
-    const answersStations = role === "WAITER" || role === "MANAGER" || role === "ADMIN";
-    const [orderRequests, tickets, newCalls, pendingPayments, alerts, stationCalls] = await Promise.all([
-      canTakeOrderRequests(role)
-        ? prisma.staffCall.count({
-            where: {
-              status: "NEW",
-              ...orderRequestWhere(),
-              table: { venueId },
-              session: { shiftId: shift.id },
-            },
-          })
-        : Promise.resolve(0),
-      ticketCountsForRole(venueId, shift.id, role),
-      types.length
-        ? prisma.staffCall.count({
-            where: {
-              status: "NEW",
-              type: { in: types },
-              table: { venueId },
-              session: { shiftId: shift.id },
-            },
-          })
-        : Promise.resolve(0),
-      canHandlePayments(role)
-        ? prisma.paymentRequest.count({
-            where: {
-              status: "PENDING",
-              table: { venueId },
-              session: { shiftId: shift.id },
-            },
-          })
-        : Promise.resolve(0),
-      openAlertsForRole(venueId, shift, role),
-      answersStations ? openStationCalls(venueId, shift.id) : Promise.resolve([]),
+    const shift = await getOpenShiftOrThrow(venueId);
+    const [work, toAccept] = await Promise.all([
+      openWorkForRole(venueId, shift, role),
+      ticketsToAccept(venueId, shift.id, role),
     ]);
 
     res.json({
@@ -417,14 +310,12 @@ staffDashboardRouter.get(
         openedAt: shift.openedAt,
       },
       // The "Orders" badge: everything waiting for an action from THIS role —
-      // guest order requests, tickets to accept, tickets to carry out.
-      newOrders: orderRequests + tickets.toAccept + tickets.toDeliver,
-      ticketsToAccept: tickets.toAccept,
-      ticketsToDeliver: tickets.toDeliver,
+      // guest order requests and tickets to accept.
+      newOrders: work.requests.length + toAccept,
       // Guests' service calls + «Кухня / Бар зовёт официанта».
-      newCalls: newCalls + stationCalls.length,
-      pendingPayments,
-      alerts,
+      newCalls: work.calls.length + work.stationCalls.length,
+      pendingPayments: work.payments.length,
+      alerts: openAlerts(role, work),
     });
   })
 );
@@ -433,7 +324,6 @@ staffDashboardRouter.get(
 const CreateTableOrderSchema = z.object({
   tableId: z.number().int().positive(),
   sessionId: z.string().min(1),
-  requestId: z.string().min(1).optional(),
   // The comment to the whole order: on top of every station card of this send.
   comment: z.string().max(500).optional(),
   items: z
@@ -461,6 +351,8 @@ const CreateTableOrderSchema = z.object({
     .max(100),
   // Kitchen: «По готовности» (each dish when ready) or «Всё вместе».
   serveMode: z.enum(["readiness", "together"]).optional(),
+  // The same order sent again after its answer was lost (see sentOnce.ts).
+  clientOrderId: z.string().trim().min(8).max(120).optional(),
 });
 
 /**
@@ -524,7 +416,7 @@ staffDashboardRouter.post(
   validate(CancelOrderItemSchema),
   asyncHandler(async (req, res) => {
     const venueId = req.staff!.venueId;
-    const shift = await getActiveShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
     const body = req.body as z.infer<typeof CancelOrderItemSchema>;
 
     const result = await cancelOrderLine({
@@ -565,121 +457,142 @@ staffDashboardRouter.post(
       throw new HttpError(403, "FORBIDDEN", "Этот аккаунт не принимает заказы");
     }
 
-    const shift = await getActiveShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
     const body = req.body as z.infer<typeof CreateTableOrderSchema>;
 
-    // The same dish may come twice (two lines with different comments).
-    const menuItemIds = Array.from(new Set(body.items.map((item) => item.menuItemId)));
+    const { value: sent, repeat } = await runOnce(
+      body.clientOrderId ? `${venueId}:${body.clientOrderId}` : null,
+      async () => {
+        // The same dish may come twice (two lines with different comments).
+        const menuItemIds = Array.from(new Set(body.items.map((item) => item.menuItemId)));
 
-    const [session, menuItems] = await Promise.all([
-      prisma.guestSession.findUnique({
-        where: { id: body.sessionId },
-        select: {
-          id: true,
-          tableId: true,
-          table: { select: { venueId: true } },
-          userId: true,
-          shiftId: true,
-          endedAt: true,
-        },
-      }),
-      prisma.menuItem.findMany({
-        where: {
-          id: { in: menuItemIds },
-          isActive: true,
-          category: { venueId, section: { in: sections } },
-        },
-        select: {
-          id: true,
-          name: true,
-          description: true,
-          categoryId: true,
-          priceCzk: true,
-          station: true,
-          category: { select: { section: true } },
-        },
-      }),
-    ]);
+        const [session, menuItems] = await Promise.all([
+          prisma.guestSession.findUnique({
+            where: { id: body.sessionId },
+            select: {
+              id: true,
+              tableId: true,
+              table: { select: { venueId: true } },
+              userId: true,
+              shiftId: true,
+              endedAt: true,
+            },
+          }),
+          prisma.menuItem.findMany({
+            where: {
+              id: { in: menuItemIds },
+              isActive: true,
+              category: { venueId, section: { in: sections } },
+            },
+            select: {
+              id: true,
+              name: true,
+              description: true,
+              categoryId: true,
+              priceCzk: true,
+              station: true,
+              category: { select: { section: true } },
+            },
+          }),
+        ]);
 
-    // Venue + active-session is the real boundary. The shift is only used to
-    // scope dashboard lists, so do NOT reject when the session's shiftId drifted
-    // (e.g. the guest selected items before the shift opened, or a shift cache
-    // race) — instead adopt the active session into the current shift below.
-    if (
-      !session ||
-      session.tableId !== body.tableId ||
-      session.table.venueId !== venueId ||
-      session.endedAt
-    ) {
-      throw new HttpError(404, "SESSION_NOT_FOUND", "Session not found for this table");
-    }
-    if (menuItems.length !== menuItemIds.length) {
-      throw new HttpError(400, "MENU_ITEM_INVALID", "Some menu items are invalid/inactive");
-    }
+        // Venue + active-session is the real boundary. The shift is only used to
+        // scope dashboard lists, so do NOT reject when the session's shiftId drifted
+        // (e.g. the guest selected items before the shift opened, or a shift cache
+        // race) — instead adopt the active session into the current shift below.
+        if (
+          !session ||
+          session.tableId !== body.tableId ||
+          session.table.venueId !== venueId ||
+          session.endedAt
+        ) {
+          throw new HttpError(404, "SESSION_NOT_FOUND", "Session not found for this table");
+        }
+        if (menuItems.length !== menuItemIds.length) {
+          throw new HttpError(400, "MENU_ITEM_INVALID", "Some menu items are invalid/inactive");
+        }
 
-    const menuById = new Map(menuItems.map((item) => [item.id, item]));
-    const picksByLine = await resolveSetPicks(venueId, body.items, menuById);
+        const menuById = new Map(menuItems.map((item) => [item.id, item]));
+        const picksByLine = await resolveSetPicks(venueId, body.items, menuById);
 
-    const { orderId, ticketIds, statusChange } = await prisma.$transaction(async (tx) => {
-      if (session.shiftId !== shift.id) {
-        await tx.guestSession.update({
-          where: { id: session.id },
-          data: { shiftId: shift.id },
-        });
+        return prisma.$transaction(async (tx) => {
+          // The table may be closing this very moment (its bill was just paid):
+          // under its row lock — the one every close takes — look again, so an
+          // order never lands on a visit that has ended.
+          await tx.$queryRaw`SELECT id FROM "Table" WHERE id = ${body.tableId} FOR NO KEY UPDATE`;
+          // Nor on a shift being closed: its stations no longer show it.
+          await lockOpenShift(tx, shift.id, SHIFT_CLOSED_TEXT);
+          const live = await tx.guestSession.findUnique({ where: { id: session.id }, select: { endedAt: true } });
+          if (!live || live.endedAt) {
+            throw new HttpError(409, "TABLE_CLOSED", "Стол уже закрыт — откройте его заново и отправьте заказ");
+          }
+          if (session.shiftId !== shift.id) {
+            await tx.guestSession.update({
+              where: { id: session.id },
+              data: { shiftId: shift.id },
+            });
+          }
+
+          // The order comment stays on the station cards only (not on the guests' order).
+          const order = await upsertOpenTableOrder(tx, {
+            tableId: body.tableId,
+            sessionId: session.id,
+            userId: session.userId,
+            shiftId: shift.id,
+          });
+
+          // One ticket per station: food → kitchen, drinks and hookahs → bar. An
+          // item may name its own station (a dessert the bar serves).
+          const ticketIds = await createStationTickets(tx, {
+            venueId,
+            tableId: body.tableId,
+            orderId: order.id,
+            shiftId: shift.id,
+            staffId: req.staff!.staffId,
+            serveMode: body.serveMode,
+            comment: body.comment,
+            lines: body.items.map((it, index) => {
+              const menuItem = menuById.get(it.menuItemId)!;
+              return {
+                menuItemId: it.menuItemId,
+                qty: it.qty,
+                comment: it.comment,
+                priceCzk: menuItem.priceCzk,
+                section: menuItem.station ?? menuItem.category.section,
+                picks: picksByLine[index],
+              };
+            }),
+          });
+
+          const statusChange = await refreshOrderStatus(tx, order.id);
+
+          // Close EVERY open order-request for this table's session once the staff
+          // has placed the order — not just the one passed in. Otherwise a lingering
+          // request keeps the guest's "Order" button stuck on "Sent" and blocks any
+          // follow-up order (dozakaz). With them cleared, the guest can immediately
+          // request more, which fires a fresh staff notification.
+          await tx.staffCall.updateMany({
+            where: {
+              tableId: body.tableId,
+              ...orderRequestWhere(),
+              status: { in: ["NEW", "ACKED"] },
+              session: { shiftId: shift.id },
+            },
+            data: {
+              status: "DONE",
+            },
+          });
+
+          return { orderId: order.id, ticketIds, statusChange };
+        }, { timeout: 15000, maxWait: 5000 });
       }
-
-      // The order comment stays on the station cards only (not on the guests' order).
-      const order = await upsertOpenTableOrder(tx, {
-        tableId: body.tableId,
-        sessionId: session.id,
-        userId: session.userId,
-        shiftId: shift.id,
-      });
-
-      // One ticket per station: food → kitchen, drinks and hookahs → bar. An
-      // item may name its own station (a dessert the bar serves).
-      const ticketIds = await createStationTickets(tx, {
-        venueId,
-        tableId: body.tableId,
-        orderId: order.id,
-        shiftId: shift.id,
-        staffId: req.staff!.staffId,
-        serveMode: body.serveMode,
-        comment: body.comment,
-        lines: body.items.map((it, index) => {
-          const menuItem = menuById.get(it.menuItemId)!;
-          return {
-            menuItemId: it.menuItemId,
-            qty: it.qty,
-            comment: it.comment,
-            priceCzk: menuItem.priceCzk,
-            section: menuItem.station ?? menuItem.category.section,
-            picks: picksByLine[index],
-          };
-        }),
-      });
-
-      const statusChange = await refreshOrderStatus(tx, order.id);
-
-      // Close EVERY open order-request for this table's session once the staff
-      // has placed the order — not just the one passed in. Otherwise a lingering
-      // request keeps the guest's "Order" button stuck on "Sent" and blocks any
-      // follow-up order (dozakaz). With them cleared, the guest can immediately
-      // request more, which fires a fresh staff notification.
-      await tx.staffCall.updateMany({
-        where: {
-          tableId: body.tableId,
-          ...orderRequestWhere(),
-          status: { in: ["NEW", "ACKED"] },
-          session: { shiftId: shift.id },
-        },
-        data: {
-          status: "DONE",
-        },
-      });
-
-      return { orderId: order.id, ticketIds, statusChange };
-    });
+    );
+    const { orderId, ticketIds, statusChange } = sent;
+    // Sent before, its answer lost: the same answer again — nothing new to announce.
+    if (repeat) {
+      res.json({ ok: true, order: { id: orderId }, ticketIds });
+      return;
+    }
 
     // Whoever punched the order hears nothing about it on their own device.
     void notifyTicketsCreated(ticketIds, { exceptDevice: staffDeviceOf(req) }).catch((e) => {
@@ -707,7 +620,7 @@ staffDashboardRouter.get(
     const venueId = req.staff!.venueId;
     const role = req.staff!.role;
     forbidStations(role);
-    const shift = await getActiveShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
 
     const sessions = await prisma.guestSession.findMany({
       where: {
@@ -759,19 +672,36 @@ staffDashboardRouter.get(
             type: true,
           },
         },
+        // The bill waiting, and those paid (only to spot a paid table below).
         payments: {
           where: {
-            status: "PENDING",
+            status: { in: ["PENDING", "CONFIRMED"] },
           },
           select: {
-            id: true,
             createdAt: true,
             status: true,
-            method: true,
+            confirmedAt: true,
           },
         },
       },
     });
+
+    // A table paid in full closes at the payment. One can be left open after
+    // a payment only when its last unpaid lines were then removed or moved:
+    // its sessions still end after the post-payment grace — checked here only
+    // for sessions that sat at a table paid since they arrived, nothing waiting.
+    const paidAtByTable = new Map<number, number>();
+    const billWaiting = new Set<number>();
+    for (const session of sessions) {
+      for (const payment of session.payments) {
+        if (payment.status === "PENDING") {
+          billWaiting.add(session.tableId);
+          continue;
+        }
+        const paidAt = (payment.confirmedAt ?? payment.createdAt).getTime();
+        if (paidAt > (paidAtByTable.get(session.tableId) ?? 0)) paidAtByTable.set(session.tableId, paidAt);
+      }
+    }
 
     // A table can have several open sessions (two guests, or one guest who
     // opened the QR in the camera and then in Safari). The table is all of
@@ -779,13 +709,16 @@ staffDashboardRouter.get(
     // hasn't signed in and has ordered nothing.
     const sessionsByTable = new Map<number, Array<(typeof sessions)[number]>>();
     for (const session of sessions) {
-      const expiry = await expireGuestSessionIfInactiveAfterPayment(session.id, {
-        id: session.id,
-        endedAt: session.endedAt,
-        startedAt: session.startedAt,
-      });
-      if (expiry.expired) {
-        continue;
+      const paidAt = paidAtByTable.get(session.tableId);
+      if (paidAt !== undefined && paidAt >= session.startedAt.getTime() && !billWaiting.has(session.tableId)) {
+        const expiry = await expireGuestSessionIfInactiveAfterPayment(session.id, {
+          id: session.id,
+          endedAt: session.endedAt,
+          startedAt: session.startedAt,
+          tableId: session.tableId,
+          shiftId: shift.id,
+        });
+        if (expiry.expired) continue;
       }
       const list = sessionsByTable.get(session.tableId) ?? [];
       list.push(session); // newest first
@@ -798,7 +731,9 @@ staffDashboardRouter.get(
       const session = tableSessions.find((candidate) => candidate.user) ?? tableSessions[0];
       const orders = tableSessions.flatMap((candidate) => candidate.orders);
       const calls = tableSessions.flatMap((candidate) => candidate.calls);
-      const payments = tableSessions.flatMap((candidate) => candidate.payments);
+      const payments = tableSessions.flatMap((candidate) =>
+        candidate.payments.filter((payment) => payment.status === "PENDING")
+      );
       // «🍽 N»: dishes, not rows — sushi picked for a set are part of the set,
       // and an EXTRA (≤ 1 Kč, punched as many times as it costs) is one thing.
       const openItemsCount = orders.reduce(
@@ -863,71 +798,35 @@ staffDashboardRouter.post(
   asyncHandler(async (req, res) => {
     const venueId = req.staff!.venueId;
     // Closing a table is part of settling it: waiter / manager only (not HOOKAH).
-    settleCtx(req);
-    const shift = await getActiveShiftOrThrow(venueId);
+    requirePayments(req.staff!.role);
+    const shift = await getOpenShiftOrThrow(venueId);
     const tableId = Number(req.params.id);
 
     if (!Number.isFinite(tableId) || tableId <= 0) {
       throw new HttpError(400, "TABLE_ID_INVALID", "Table id is invalid");
     }
 
-    const session = await getActiveTableSessionOrThrow({
-      tableId,
-      venueId,
-      shiftId: shift.id,
-    });
-
-    const closureState = await getGuestSessionClosureState(session.id, {
-      id: session.id,
-      endedAt: session.endedAt,
-      startedAt: session.startedAt,
-    });
-    if ("missing" in closureState || "ended" in closureState || !closureState.eligible) {
-      throw new HttpError(409, "TABLE_SESSION_NOT_SETTLED", disconnectBlockedReason());
-    }
-
-    const openSessions = await prisma.guestSession.findMany({
-      where: {
-        tableId,
-        shiftId: shift.id,
-        endedAt: null,
-        table: { venueId },
-      },
-      select: {
-        id: true,
-        endedAt: true,
-        startedAt: true,
-      },
-      orderBy: { startedAt: "desc" },
-    });
-
-    const closableSessionIds: string[] = [];
-    for (const candidate of openSessions) {
-      const candidateClosure = await getGuestSessionClosureState(candidate.id, {
-        id: candidate.id,
-        endedAt: candidate.endedAt,
-        startedAt: candidate.startedAt,
-      });
-
-      if (!("missing" in candidateClosure) && !("ended" in candidateClosure) && candidateClosure.eligible) {
-        closableSessionIds.push(candidate.id);
+    // Under the table's row lock, as every close: an order sent at the same
+    // moment either lands first (the bill is open again, the close is
+    // refused) or finds the table closed.
+    const { closed, endedAt } = await prisma.$transaction(async (tx) => {
+      const found = await tx.$queryRaw<unknown[]>`SELECT id FROM "Table" WHERE id = ${tableId} AND "venueId" = ${venueId} FOR NO KEY UPDATE`;
+      if (found.length === 0) throw new HttpError(404, "TABLE_NOT_FOUND", "Стол не найден");
+      const endedAt = new Date();
+      const closed = await closeOpenSessions(tx, { tableId, shiftId: shift.id, requirePayment: false, endedAt });
+      if (!closed) {
+        throw new HttpError(409, "TABLE_SESSION_NOT_SETTLED", "Сессию можно закрыть только после полной оплаты счета.");
       }
+      return { closed, endedAt };
+    }, { timeout: 15000, maxWait: 5000 });
+
+    // Already closed (by another phone, or a payment): nothing more to tell anyone.
+    if (closed.length > 0) {
+      emitGuestEvent(tableId, "session-ended");
+      emitStaffEvent(venueId, { kind: "DATA_CHANGED" });
     }
 
-    const endedAt = new Date();
-
-    await prisma.guestSession.updateMany({
-      where: {
-        id: { in: closableSessionIds },
-        endedAt: null,
-      },
-      data: { endedAt },
-    });
-
-    emitGuestEvent(tableId, "session-ended");
-    emitStaffEvent(venueId, { kind: "DATA_CHANGED" });
-
-    res.json({ ok: true, sessionId: session.id, closedSessionIds: closableSessionIds, endedAt: endedAt.toISOString() });
+    res.json({ ok: true, sessionId: closed[0] ?? null, closedSessionIds: closed, endedAt: endedAt.toISOString() });
   })
 );
 
@@ -936,16 +835,13 @@ const TableLinesSchema = z
   .min(1)
   .max(100);
 
-// Manager: every table of the venue to move lines to (busy ones first).
 // «Кухня / Бар зовёт официанта»: open calls and «Иду».
 staffDashboardRouter.get(
   "/station-calls",
   asyncHandler(async (req, res) => {
     const venueId = req.staff!.venueId;
-    const role = req.staff!.role;
-    const shift = await getActiveShiftOrThrow(venueId);
-    const answers = role === "WAITER" || role === "MANAGER" || role === "ADMIN";
-    const calls = answers ? await openStationCalls(venueId, shift.id) : [];
+    const shift = await getOpenShiftOrThrow(venueId);
+    const calls = answersStationCalls(req.staff!.role) ? await openStationCalls(venueId, shift.id) : [];
     res.setHeader("Cache-Control", "private, no-store");
     res.json({ ok: true, calls });
   })
@@ -955,7 +851,7 @@ staffDashboardRouter.post(
   "/station-calls/:station/ack",
   asyncHandler(async (req, res) => {
     const venueId = req.staff!.venueId;
-    const shift = await getActiveShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
     const station = z.enum(["DISHES", "DRINKS", "HOOKAH"]).parse(req.params.station);
     const result = await ackStationCalls(
       { venueId, shiftId: shift.id, staffId: req.staff!.staffId, role: req.staff!.role },
@@ -966,20 +862,12 @@ staffDashboardRouter.post(
 );
 
 // Regulars who didn't scan: find their account, open the table, attach them.
-function settleCtx(req: any) {
-  const role = req.staff!.role;
-  forbidStations(role);
-  if (!canHandlePayments(role)) {
-    throw new HttpError(403, "FORBIDDEN", "Только официант или менеджер");
-  }
-}
-
 staffDashboardRouter.get(
   "/guests/search",
   asyncHandler(async (req, res) => {
-    settleCtx(req);
+    requirePayments(req.staff!.role);
     const venueId = req.staff!.venueId;
-    const shift = await getActiveShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
     const guests = await searchGuests(
       { venueId, shiftId: shift.id, staffId: req.staff!.staffId },
       String(req.query.q ?? "")
@@ -992,9 +880,9 @@ staffDashboardRouter.get(
 staffDashboardRouter.post(
   "/tables/:id/open",
   asyncHandler(async (req, res) => {
-    settleCtx(req);
+    requirePayments(req.staff!.role);
     const venueId = req.staff!.venueId;
-    const shift = await getActiveShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
     const result = await openTable({ venueId, shiftId: shift.id, staffId: req.staff!.staffId }, Number(req.params.id));
     res.json({ ok: true, ...result });
   })
@@ -1004,9 +892,9 @@ staffDashboardRouter.post(
   "/tables/:id/guests",
   validate(z.object({ userId: z.string().trim().min(1).max(64) })),
   asyncHandler(async (req, res) => {
-    settleCtx(req);
+    requirePayments(req.staff!.role);
     const venueId = req.staff!.venueId;
-    const shift = await getActiveShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
     const result = await attachGuest(
       { venueId, shiftId: shift.id, staffId: req.staff!.staffId },
       Number(req.params.id),
@@ -1019,9 +907,9 @@ staffDashboardRouter.post(
 staffDashboardRouter.delete(
   "/tables/:id/guests/:sessionId",
   asyncHandler(async (req, res) => {
-    settleCtx(req);
+    requirePayments(req.staff!.role);
     const venueId = req.staff!.venueId;
-    const shift = await getActiveShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
     const result = await detachGuest(
       { venueId, shiftId: shift.id, staffId: req.staff!.staffId },
       Number(req.params.id),
@@ -1031,12 +919,13 @@ staffDashboardRouter.delete(
   })
 );
 
+// Manager: every table of the venue to move lines to.
 staffDashboardRouter.get(
   "/tables/choices",
   asyncHandler(async (req, res) => {
     const venueId = req.staff!.venueId;
     forbidStations(req.staff!.role);
-    const shift = await getActiveShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
     const [tables, open] = await Promise.all([
       prisma.table.findMany({
         where: { venueId },
@@ -1071,7 +960,7 @@ staffDashboardRouter.post(
   validate(z.object({ lines: TableLinesSchema, reason: z.string().trim().max(200).optional() })),
   asyncHandler(async (req, res) => {
     const venueId = req.staff!.venueId;
-    const shift = await getActiveShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
     const body = req.body as { lines: TableLine[]; reason?: string };
     const result = await cancelTableLines(
       { venueId, shiftId: shift.id, staffId: req.staff!.staffId, role: req.staff!.role, deviceId: staffDeviceOf(req) },
@@ -1089,7 +978,7 @@ staffDashboardRouter.post(
   validate(z.object({ toTableId: z.number().int().positive(), lines: TableLinesSchema })),
   asyncHandler(async (req, res) => {
     const venueId = req.staff!.venueId;
-    const shift = await getActiveShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
     const body = req.body as { toTableId: number; lines: TableLine[] };
     const result = await moveTableLines(
       { venueId, shiftId: shift.id, staffId: req.staff!.staffId, role: req.staff!.role },
@@ -1107,215 +996,85 @@ staffDashboardRouter.get(
     const venueId = req.staff!.venueId;
     const role = req.staff!.role;
     forbidStations(role);
-    const shift = await getActiveShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
     const tableId = Number(req.params.id);
 
     if (!Number.isFinite(tableId) || tableId <= 0) {
       throw new HttpError(400, "TABLE_ID_INVALID", "Table id is invalid");
     }
 
-    const session = await getActiveTableSessionOrThrow({
-      tableId,
-      venueId,
-      shiftId: shift.id,
-    });
-
     // Whoever settles the table sees the whole bill (hookah included — it is
     // part of what they collect); the hookah master sees his own lines only.
     const sections = canHandlePayments(role) ? null : orderSectionsForRole(role);
 
-    // Every guest who is at the table now (not just the newest session).
-    const openSessions = await prisma.guestSession.findMany({
-      where: { tableId, endedAt: null, shiftId: shift.id, table: { venueId } },
-      orderBy: { startedAt: "desc" },
-      select: {
-        id: true,
-        startedAt: true,
-        userId: true,
-        boundById: true,
-        // cardNumber only for the «people» list's card tail (never sent whole).
-        user: { select: { id: true, name: true, cardNumber: true } },
-      },
-    });
-    const openSessionIds = openSessions.map((candidate) => candidate.id);
-    const primary = openSessions.find((candidate) => candidate.user) ?? openSessions[0];
-
-    const [orders, activeCalls, pendingPayment] = await Promise.all([
-      prisma.order.findMany({
-        where: {
-          tableId,
-          sessionId: { in: openSessionIds },
-          status: { not: "CANCELLED" },
-          ...(sections
-            ? {
-                items: {
-                  some: {
-                    menuItem: {
-                      category: {
-                        section: { in: sections },
-                      },
-                    },
-                  },
-                },
-              }
-            : {}),
-        },
-        orderBy: { createdAt: "asc" },
-        include: {
-          items: sections
-            ? {
-                where: {
-                  menuItem: { category: { section: { in: sections } } },
-                },
-                include: {
-                  menuItem: { select: { id: true, name: true, nameCs: true, description: true } },
-                },
-              }
-            : {
-                include: {
-                  menuItem: { select: { id: true, name: true, nameCs: true, description: true } },
-                },
-              },
-        },
-      }),
-      prisma.staffCall.findMany({
-        where: {
-          sessionId: { in: openSessionIds },
-          status: { in: ["NEW", "ACKED"] },
-          type: { in: callTypesForRole(role) },
-        },
-        orderBy: { createdAt: "desc" },
+    const [openSessions, bill, pendingPayment] = await Promise.all([
+      // Every guest who is at the table now (not just the newest session).
+      prisma.guestSession.findMany({
+        where: { tableId, endedAt: null, shiftId: shift.id, table: { venueId } },
+        orderBy: { startedAt: "desc" },
         select: {
           id: true,
-          type: true,
-          status: true,
-          message: true,
-          createdAt: true,
+          startedAt: true,
+          userId: true,
+          boundById: true,
+          table: { select: { id: true, code: true, label: true } },
+          // cardNumber only for the «people» list's card tail (never sent whole).
+          user: { select: { id: true, name: true, cardNumber: true } },
         },
       }),
+      // The same bill request-payment and the guest's phone compute.
+      loadTableBill(prisma, { tableId, shiftId: shift.id, sections }),
       prisma.paymentRequest.findFirst({
-        where: {
-          tableId,
-          sessionId: { in: openSessionIds },
-          status: "PENDING",
-        },
+        where: pendingBillWhere(tableId, shift.id),
         orderBy: { createdAt: "desc" },
         select: {
           id: true,
           status: true,
-          session: { select: { userId: true, user: { select: { name: true } } } },
+          sessionId: true,
           method: true,
           createdAt: true,
           billTotalCzk: true,
           useLoyalty: true,
-          loyaltyAppliedCzk: true,
           tipCzk: true,
-          confirmation: {
-            select: {
-              amountCzk: true,
-            },
-          },
           itemsJson: true,
+          session: { select: { userId: true, user: { select: { name: true } } } },
         },
       }),
     ]);
-
-    // What the waiter must actually collect. `loyaltyAppliedCzk` is written
-    // only at confirmation, so for a PENDING request it is always 0 in the row —
-    // compute the cashback the guest asked to use the same way /confirm will,
-    // otherwise staff would charge the full bill.
-    let pendingAvailableCashbackCzk = 0;
-    // Cashback belongs to the guest who asked for the bill.
-    const payerUserId: string | null = pendingPayment?.session?.userId ?? null;
-    const pendingUsesCashback = !!pendingPayment?.useLoyalty && !!payerUserId;
-    if (pendingUsesCashback) {
-      const loyaltyTxns = await prisma.loyaltyTransaction.findMany({
-        where: { userId: payerUserId!, venueId },
-        select: {
-          cashbackCzk: true,
-          redeemedAmountCzk: true,
-          availableAt: true,
-          createdAt: true,
-        },
-      });
-      pendingAvailableCashbackCzk = summarizeLoyalty(loyaltyTxns).availableCzk;
+    // Venue-scoped: nobody at this table (or not this venue's table) — nothing to show.
+    if (openSessions.length === 0) {
+      throw new HttpError(404, "TABLE_SESSION_NOT_FOUND", "Active table session not found");
     }
-    const pendingTipCzk = pendingPayment?.tipCzk ?? 0;
-    // Same total as /confirm: an old bill without a stored total is the sum
-    // of its lines (otherwise the screen and the confirmation would differ).
-    const pendingBillTotalCzk = pendingPayment
-      ? pendingPayment.billTotalCzk ||
-        parsePaymentItemsJson(pendingPayment.itemsJson).reduce((sum, item) => sum + item.totalCzk, 0)
-      : 0;
-    const pendingDue = billDue({
-      billTotalCzk: pendingBillTotalCzk,
-      useLoyalty: pendingUsesCashback,
-      availableCashbackCzk: pendingAvailableCashbackCzk,
-      tipCzk: pendingTipCzk,
-    });
-    const pendingLoyaltyAppliedCzk = pendingDue.loyaltyAppliedCzk;
-    const pendingDueCzk = pendingPayment ? pendingDue.dueCzk : 0;
+    const primary = openSessions.find((candidate) => candidate.user) ?? openSessions[0];
 
-    const confirmedPayments = await prisma.paymentRequest.findMany({
-      where: {
-        tableId,
-        status: "CONFIRMED",
-        session: { shiftId: shift.id },
-      },
-      select: {
-        status: true,
-        createdAt: true,
-        confirmedAt: true,
-        itemsJson: true,
-        confirmation: {
-          select: {
-            itemsJson: true,
-            createdAt: true,
-          },
-        },
-      },
-    });
-
-    const payableItems = buildPayableTableItems({
-      orders: orders.map((order) => ({
-        id: order.id,
-        createdAt: order.createdAt,
-        status: order.status,
-        items: order.items.map((item) => ({
-          id: item.id,
-          qty: item.qty,
-          priceCzk: item.priceCzk,
-          comment: item.comment,
-          menuItem: item.menuItem,
-        })),
-      })),
-      payments: confirmedPayments,
-    });
-
-    const billTotalCzk = payableItems.reduce((sum, item) => sum + item.totalCzk, 0);
-    const canDisconnect = !pendingPayment && billTotalCzk <= 0;
-
-    // Each signed-in guest's cashback usable right now (this venue) — the
-    // waiter can take it off their part of the bill.
-    const peopleIds = Array.from(new Set(openSessions.map((candidate) => candidate.userId).filter((id): id is string => !!id)));
-    const peopleTxns = peopleIds.length
+    // Cashback of everyone signed in at the table and of the bill's payer
+    // (cashback belongs to the guest who asked for the bill).
+    const payerUserId = pendingPayment?.session.userId ?? null;
+    const peopleIds = Array.from(
+      new Set([...openSessions.map((candidate) => candidate.userId), payerUserId].filter((id): id is string => !!id))
+    );
+    const loyaltyTxns = peopleIds.length
       ? await prisma.loyaltyTransaction.findMany({
           where: { userId: { in: peopleIds }, venueId },
           select: { userId: true, cashbackCzk: true, redeemedAmountCzk: true, availableAt: true, createdAt: true },
         })
       : [];
-    const loyaltyOf = (userId: string) => summarizeLoyalty(peopleTxns.filter((txn) => txn.userId === userId));
+    const loyaltyOf = (userId: string) => summarizeLoyalty(loyaltyTxns.filter((txn) => txn.userId === userId));
+
+    const payableItems = payableItemsOf(bill.lines);
+    const billTotalCzk = payableItems.reduce((sum, item) => sum + item.totalCzk, 0);
+    const canDisconnect = !pendingPayment && billTotalCzk <= 0;
 
     res.json({
       ok: true,
-      table: toPublicTable(session.table),
+      table: toPublicTable(openSessions[0].table),
       session: {
-        id: primary?.id ?? session.id,
+        id: primary.id,
         startedAt: openSessions.reduce(
           (earliest, candidate) => (candidate.startedAt < earliest ? candidate.startedAt : earliest),
-          session.startedAt
+          primary.startedAt
         ),
-        user: primary?.user ? { id: primary.user.id, name: primary.user.name } : session.user,
+        user: primary.user ? { id: primary.user.id, name: primary.user.name } : null,
       },
       // Everyone signed in at the table.
       guests: guestNames(openSessions),
@@ -1334,6 +1093,7 @@ staffDashboardRouter.get(
         for (const candidate of openSessions) {
           if (!candidate.user || seen.has(candidate.user.id)) continue;
           seen.add(candidate.user.id);
+          const loyalty = loyaltyOf(candidate.user.id);
           people.push({
             sessionId: candidate.id,
             userId: candidate.user.id,
@@ -1341,38 +1101,44 @@ staffDashboardRouter.get(
             card: cardTail(candidate.user.cardNumber),
             attached: !!candidate.boundById,
             // Usable now / earned today, usable from tomorrow (next Prague midnight).
-            cashbackCzk: loyaltyOf(candidate.user.id).availableCzk,
-            cashbackSoonCzk: loyaltyOf(candidate.user.id).pendingCzk,
+            cashbackCzk: loyalty.availableCzk,
+            cashbackSoonCzk: loyalty.pendingCzk,
           });
         }
         return people;
       })(),
-      orders: orders.map((order) => ({
-        ...order,
-        totalCzk: order.items.reduce((sum, item) => sum + item.qty * item.priceCzk, 0),
-      })),
       payableItems,
       billTotalCzk,
-      activeCalls: activeCalls.map((call) => ({ ...call, message: staffCallMessage(call.type, call.message) })),
       pendingPayment: pendingPayment
-        ? {
-            ...pendingPayment,
-            billTotalCzk: pendingBillTotalCzk,
-            // Whose account gets the cashback of this bill (null: nobody's).
-            payerName: pendingPayment.session?.userId
-              ? pendingPayment.session.user?.name?.trim() || "Гость с аккаунтом"
-              : null,
-            loyaltyAppliedCzk: pendingLoyaltyAppliedCzk,
-            tipCzk: pendingTipCzk,
-            dueCzk: pendingDueCzk,
-            selectedItems: parsePaymentItemsJson(pendingPayment.itemsJson),
-          }
+        ? (() => {
+            // What the waiter collects, by the formula /confirm checks it
+            // against (`loyaltyAppliedCzk` is written only at confirmation).
+            const due = billDue({
+              billTotalCzk: billTotalOf(pendingPayment),
+              useLoyalty: pendingPayment.useLoyalty && !!payerUserId,
+              availableCashbackCzk: payerUserId ? loyaltyOf(payerUserId).availableCzk : 0,
+              tipCzk: pendingPayment.tipCzk,
+            });
+            return {
+              id: pendingPayment.id,
+              status: pendingPayment.status,
+              // Who pays: /confirm refuses the bill if it went to somebody else meanwhile.
+              sessionId: pendingPayment.sessionId,
+              method: pendingPayment.method,
+              createdAt: pendingPayment.createdAt,
+              billTotalCzk: due.billTotalCzk,
+              useLoyalty: pendingPayment.useLoyalty,
+              // Whose account gets the cashback of this bill (null: nobody's).
+              payerName: payerUserId ? pendingPayment.session.user?.name?.trim() || "Гость с аккаунтом" : null,
+              loyaltyAppliedCzk: due.loyaltyAppliedCzk,
+              tipCzk: due.tipCzk,
+              dueCzk: due.dueCzk,
+            };
+          })()
         : null,
       capabilities: {
-        canAddItems: true,
         canSettle: canHandlePayments(role),
         canDisconnect,
-        disconnectBlockedReason: canDisconnect ? null : disconnectBlockedReason(),
       },
     });
   })
@@ -1391,117 +1157,68 @@ const CreateStaffTablePaymentSchema = z.object({
     .min(1)
     .max(300)
     .optional(),
-});
+  // «Картой / Наличными · сумма»: the waiter has the money — the bill is
+  // confirmed at once. Without it (apps opened before this version) the bill
+  // waits for «Подтвердить оплату».
+  settle: z.literal(true).optional(),
+  // What the waiter saw: the bill and the amount on the button. A bill that
+  // comes to anything else is refused (lines added, cashback changed).
+  expectedTotalCzk: z.number().int().min(0).optional(),
+  expectedDueCzk: z.number().int().min(0).optional(),
+}).refine(
+  (body) => !body.settle || (body.expectedTotalCzk !== undefined && body.expectedDueCzk !== undefined),
+  { message: "settle needs expectedTotalCzk and expectedDueCzk" }
+);
 
 staffDashboardRouter.post(
   "/tables/:id/request-payment",
   validate(CreateStaffTablePaymentSchema),
   asyncHandler(async (req, res) => {
     const venueId = req.staff!.venueId;
-    const role = req.staff!.role;
-    const shift = await getActiveShiftOrThrow(venueId);
+    requirePayments(req.staff!.role);
+    const shift = await getOpenShiftOrThrow(venueId);
     const tableId = Number(req.params.id);
 
-    if (!canHandlePayments(role)) {
-      throw new HttpError(403, "FORBIDDEN", "Only waiter or manager can settle a table");
-    }
     if (!Number.isFinite(tableId) || tableId <= 0) {
       throw new HttpError(400, "TABLE_ID_INVALID", "Table id is invalid");
     }
 
     const body = req.body as z.infer<typeof CreateStaffTablePaymentSchema>;
-    await getActiveTableSessionOrThrow({
-      tableId,
-      venueId,
-      shiftId: shift.id,
-    });
 
     // The bill goes on the payer's session: confirming it gives THEIR account
     // the cashback. Without a choice — the guest signed in at the table (not
     // simply the newest session, which may be a friend without an account).
-    const seated = await prisma.guestSession.findMany({
-      where: { tableId, shiftId: shift.id, endedAt: null, table: { venueId } },
-      orderBy: { startedAt: "desc" },
-      select: { id: true, userId: true },
-    });
-    let session: { id: string; userId?: string | null } | undefined;
-    if (body.payerSessionId === "none") {
-      session =
-        seated.find((candidate) => !candidate.userId) ??
-        (await prisma.guestSession.create({ data: { tableId, shiftId: shift.id }, select: { id: true, userId: true } }));
+    const [seated, bill] = await Promise.all([
+      prisma.guestSession.findMany({
+        where: { tableId, shiftId: shift.id, endedAt: null, table: { venueId } },
+        orderBy: { startedAt: "desc" },
+        select: { id: true, userId: true },
+      }),
+      // Table-wide within the shift — the same bill the table screen and the
+      // guest's phone show, whichever session each order hangs on.
+      loadTableBill(prisma, { tableId, shiftId: shift.id }),
+    ]);
+    // Venue-scoped: nobody at this table (or not this venue's table).
+    if (seated.length === 0) {
+      throw new HttpError(404, "TABLE_SESSION_NOT_FOUND", "Active table session not found");
+    }
+    // «Без аккаунта» with nobody like that at the table: a session is made for
+    // them together with the bill (below), so a refused bill leaves none behind.
+    const anonymous = body.payerSessionId === "none";
+    let session: { id: string; userId: string | null } | undefined;
+    if (anonymous) {
+      session = seated.find((candidate) => !candidate.userId);
     } else if (body.payerSessionId) {
       session = seated.find((candidate) => candidate.id === body.payerSessionId);
       if (!session) throw new HttpError(400, "PAYER_NOT_AT_TABLE", "Этого гостя нет за столом — обновите стол");
     } else {
       session = seated.find((candidate) => candidate.userId) ?? seated[0];
     }
-    if (!session) throw new HttpError(404, "SESSION_NOT_FOUND", "No active session for this table");
     // Cashback can only come off a bill paid by a guest with an account; how
     // much is decided at confirmation (their balance at that moment).
-    const useLoyalty = !!body.useCashback && !!session.userId;
+    const useLoyalty = !!body.useCashback && !!session?.userId;
 
-    const tableWithBilling = await prisma.table.findUnique({
-      where: { id: tableId },
-      select: {
-        venueId: true,
-        orders: {
-          // Table-wide common bill within the current shift — must match the
-          // guest payment path (payments.routes.ts), which scopes by shift, not
-          // by a single session. Scoping by one sessionId here would show a
-          // partial bill when the table's open order is bound to another of the
-          // party's sessions.
-          where: {
-            session: { shiftId: shift.id },
-            status: { not: "CANCELLED" },
-          },
-          orderBy: { createdAt: "asc" },
-          select: {
-            id: true,
-            createdAt: true,
-            status: true,
-            items: {
-              select: {
-                id: true,
-                qty: true,
-                priceCzk: true,
-                comment: true,
-                menuItem: {
-                  select: { id: true, name: true, nameCs: true, description: true },
-                },
-              },
-            },
-          },
-        },
-        payments: {
-          where: {
-            status: "CONFIRMED",
-            session: { shiftId: shift.id },
-          },
-          select: {
-            status: true,
-            createdAt: true,
-            confirmedAt: true,
-            itemsJson: true,
-            confirmation: {
-              select: {
-                itemsJson: true,
-                createdAt: true,
-              },
-            },
-          },
-        },
-      },
-    });
-
-    if (!tableWithBilling || tableWithBilling.venueId !== venueId) {
-      throw new HttpError(404, "TABLE_NOT_FOUND", "Table not found");
-    }
-
-    const payableItems = buildPayableTableItems({
-      orders: tableWithBilling.orders,
-      payments: tableWithBilling.payments,
-    });
-
+    const payableItems = payableItemsOf(bill.lines);
     if (!payableItems.length) {
       throw new HttpError(409, "NOTHING_TO_PAY", "Nothing left to pay in this tab");
     }
@@ -1526,6 +1243,11 @@ staffDashboardRouter.post(
     if (billTotalCzk <= 0) {
       throw new HttpError(400, "EMPTY_PAYMENT_SELECTION", "Выберите хотя бы одну позицию");
     }
+    // The waiter collects what the screen showed: a line added in the
+    // meantime (even one the cashback would cover) is not slipped in.
+    if (body.settle && billTotalCzk !== body.expectedTotalCzk) {
+      throw new HttpError(409, "BILL_CHANGED", BILL_CHANGED_TEXT);
+    }
     const itemsJson = billed.map((item) => ({
       orderItemId: item.orderItemId,
       menuItemId: item.menuItemId,
@@ -1537,72 +1259,58 @@ staffDashboardRouter.post(
       comment: item.comment,
     }));
 
-    // One PENDING payment per table (matches the guest path): reuse any open
-    // request at the table instead of creating a second one — two coexisting
-    // PENDING requests both snapshot the full payable bill and could each be
-    // confirmed, double-charging and double-granting cashback. "Find → update
-    // or create" runs under a lock on the table row, so two taps (or a waiter
-    // and a guest's phone) at the same moment can't both create one.
-    const payerSessionId = session.id;
-    const { payment, reissued } = await prisma.$transaction(async (tx) => {
+    // One PENDING bill per table (as the guest's phone): written under a lock
+    // on the table row, so two taps (or a waiter and a guest's phone) at the
+    // same moment can't both create one — two bills for the same lines could
+    // each be confirmed, collecting twice.
+    const { payment, reissued, settled } = await prisma.$transaction(async (tx) => {
       // NO KEY UPDATE: serialises bill writers on this table but doesn't block
       // orders / calls / sessions being inserted for it (their FK check).
       await tx.$queryRaw`SELECT id FROM "Table" WHERE id = ${tableId} FOR NO KEY UPDATE`;
-      // The shift must still be open — and stays open until we commit: shift
-      // close updates this row, so it waits for us and then sees this bill.
-      const openShift = await tx.$queryRaw<unknown[]>`SELECT 1 FROM "Shift" WHERE id = ${shift.id} AND status = 'OPEN' FOR SHARE`;
-      if (openShift.length === 0) {
-        throw new HttpError(409, "SHIFT_NOT_OPEN", "No active shift");
+      await lockOpenShift(tx, shift.id, SHIFT_CLOSED_TEXT);
+      // The lines were read before the lock: another phone may have settled,
+      // moved or removed them in between. Nothing is written.
+      if (await staleBillLines(tx, { tableId, shiftId: shift.id, lines: itemsJson })) {
+        throw new HttpError(409, "BILL_CHANGED", BILL_CHANGED_TEXT);
       }
 
-      const existing = await tx.paymentRequest.findFirst({
-        where: {
-          tableId,
-          status: "PENDING",
-          session: { shiftId: shift.id },
-        },
-        orderBy: { createdAt: "desc" },
-        select: { id: true, sessionId: true },
-      });
-
-      if (existing) {
-        const updated = await tx.paymentRequest.updateMany({
-          where: { id: existing.id, status: "PENDING" },
-          data: {
-            sessionId: payerSessionId,
-            method: body.method,
-            billTotalCzk,
-            useLoyalty,
-            loyaltyAppliedCzk: 0,
-            itemsJson,
-            // The tip was the previous payer's choice: a bill re-issued to
-            // somebody else starts without one.
-            ...(existing.sessionId === payerSessionId ? {} : { tipCzk: 0 }),
-          },
-        });
-        if (updated.count > 0) {
-          return {
-            payment: await tx.paymentRequest.findUniqueOrThrow({ where: { id: existing.id } }),
-            reissued: true,
-          };
-        }
-        // It was cancelled a moment ago: no open bill any more, so a new one
-        // is created below (safe — we still hold the table lock).
+      const existing = await findPendingBill(tx, tableId, shift.id);
+      // The guest started paying from their phone a moment ago: their bill
+      // (tip, cashback) is confirmed on the table screen, never overwritten.
+      if (existing && body.settle) {
+        throw new HttpError(409, "PAYMENT_PENDING", "Гость уже начал оплату с телефона — подтвердите её на экране стола");
       }
 
-      const created = await tx.paymentRequest.create({
-        data: {
-          sessionId: payerSessionId,
-          tableId,
-          method: body.method,
-          billTotalCzk,
-          useLoyalty,
-          loyaltyAppliedCzk: 0,
-          itemsJson,
-        },
+      const payerSessionId =
+        session?.id ?? (await tx.guestSession.create({ data: { tableId, shiftId: shift.id }, select: { id: true } })).id;
+      const written = await writePendingBill(tx, existing, {
+        tableId,
+        sessionId: payerSessionId,
+        method: body.method,
+        billTotalCzk,
+        useLoyalty,
+        itemsJson,
+        // The tip was the previous payer's choice: a bill re-issued to
+        // somebody else starts without one.
+        tipCzk: existing?.sessionId === payerSessionId ? undefined : 0,
       });
-      return { payment: created, reissued: false };
+      if (!body.settle) return { ...written, settled: null };
+
+      const settled = await confirmBill(tx, {
+        id: written.payment.id,
+        venueId,
+        shiftId: shift.id,
+        staffId: req.staff!.staffId,
+        expectedDueCzk: body.expectedDueCzk,
+      });
+      return { payment: settled.updated, reissued: false, settled };
     }, { timeout: 15000, maxWait: 5000 });
+
+    if (settled) {
+      announceBillConfirmed(venueId, payment.id, payment.tableId, settled.tableClosed);
+      res.json({ ok: true, payment, loyaltyAppliedCzk: settled.loyaltyAppliedCzk, tableClosed: settled.tableClosed });
+      return;
+    }
 
     void notifyPaymentRequested(payment.id, { exceptDevice: staffDeviceOf(req) }).catch((e: unknown) => {
       console.warn("push notifyPaymentRequested failed", e);
@@ -1637,7 +1345,7 @@ staffDashboardRouter.get(
     const status = parsedStatus.data;
     const types = callTypesForRole(role);
 
-    const shift = await getActiveShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
     if (types.length === 0) {
       return res.json({ ok: true, calls: [] });
     }
@@ -1672,7 +1380,7 @@ staffDashboardRouter.get(
   asyncHandler(async (req, res) => {
     const venueId = req.staff!.venueId;
     const role = req.staff!.role;
-    const shift = await getActiveShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
 
     if (!canTakeOrderRequests(role)) {
       return res.json({ ok: true, requests: [] });
@@ -1710,7 +1418,7 @@ staffDashboardRouter.post(
   asyncHandler(async (req, res) => {
     const venueId = req.staff!.venueId;
     const role = req.staff!.role;
-    const shift = await getActiveShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
 
     if (!canTakeOrderRequests(role)) {
       throw new HttpError(403, "FORBIDDEN", "This role cannot take table orders");
@@ -1775,7 +1483,7 @@ staffDashboardRouter.post(
     if (!canTakeOrderRequests(req.staff!.role)) {
       throw new HttpError(403, "FORBIDDEN", "This role cannot take table orders");
     }
-    const shift = await getActiveShiftOrThrow(venueId);
+    const shift = await getOpenShiftOrThrow(venueId);
 
     const { id } = IdParamSchema.parse(req.params);
     const request = await prisma.staffCall.findUnique({
@@ -1817,7 +1525,7 @@ staffDashboardRouter.patch(
   asyncHandler(async (req, res) => {
     const venueId = req.staff!.venueId;
     const role = req.staff!.role;
-    await getActiveShiftOrThrow(venueId);
+    await getOpenShiftOrThrow(venueId);
 
     const { id } = IdParamSchema.parse(req.params);
     const { status } = req.body as z.infer<typeof UpdateCallStatusSchema>;
@@ -1876,43 +1584,227 @@ staffDashboardRouter.patch(
 
 // PAYMENTS
 const ConfirmPaymentSchema = z.object({
-  // Old field, still accepted from older clients; not used.
-  amountCzk: z.coerce.number().int().min(1).optional(),
-  // The «К оплате» the waiter saw (pendingPayment.dueCzk). When sent, the bill
-  // is confirmed only if it still comes to exactly this; omitted → no check.
+  // What the waiter saw on the table screen (pendingPayment.dueCzk, .method,
+  // .sessionId). Each one sent must still be the bill's, or nothing is
+  // confirmed; an omitted one is not checked (apps opened before it existed).
   expectedDueCzk: z.number().int().min(0).optional(),
+  expectedMethod: z.enum(["CARD", "CASH"]).optional(),
+  expectedPayerSessionId: z.string().max(64).nullable().optional(),
 });
 
 /**
- * Close every open session at the table once its whole bill is paid (nothing
- * unpaid, no other bill waiting). The bill is table-wide within the shift, so
- * all sessions of that shift close together. Returns whether it closed.
+ * Under the table's row lock: end every open session of the table in this
+ * shift once nothing is owed and no bill is waiting (`requirePayment`: and a
+ * bill was paid — the close that follows a payment). Its guests' bill and
+ * help calls end with it. Returns the ended session ids ([] — none was
+ * open), or null while the bill is still open.
  */
-async function closeTableIfFullyPaid(tableId: number, paidSessionId: string) {
-  const paidSession = await prisma.guestSession.findUnique({
-    where: { id: paidSessionId },
-    select: { shiftId: true },
+async function closeOpenSessions(
+  tx: Prisma.TransactionClient,
+  params: { tableId: number; shiftId: string; requirePayment: boolean; endedAt: Date }
+): Promise<string[] | null> {
+  const { tableId, shiftId } = params;
+  const open = await tx.guestSession.findMany({
+    where: { tableId, shiftId, endedAt: null },
+    orderBy: { startedAt: "desc" },
+    select: { id: true },
   });
-  if (!paidSession) return false;
+  if (open.length === 0) return [];
 
-  const openSessions = await prisma.guestSession.findMany({
-    where: paidSession.shiftId
-      ? { tableId, shiftId: paidSession.shiftId, endedAt: null }
-      : { id: paidSessionId, endedAt: null },
-    select: { id: true, endedAt: true, startedAt: true },
-    orderBy: { startedAt: "asc" },
+  const [bill, waiting] = await Promise.all([
+    loadTableBill(tx, { tableId, shiftId }),
+    tx.paymentRequest.count({ where: pendingBillWhere(tableId, shiftId) }),
+  ]);
+  if (bill.lines.length > 0 || waiting > 0) return null;
+  if (params.requirePayment && bill.payments.length === 0) return null;
+
+  const ids = open.map((session) => session.id);
+  await tx.guestSession.updateMany({ where: { id: { in: ids }, endedAt: null }, data: { endedAt: params.endedAt } });
+  await tx.staffCall.updateMany({
+    where: { tableId, type: { in: ["BILL", "HELP"] }, status: { in: ["NEW", "ACKED"] }, session: { shiftId } },
+    data: { status: "DONE" },
   });
-  if (openSessions.length === 0) return false;
+  return ids;
+}
 
-  const closure = await getGuestSessionClosureState(openSessions[0].id, openSessions[0]);
-  if ("missing" in closure || "ended" in closure) return false;
-  if (!closure.hasConfirmedPayment || !closure.billFullyPaid) return false;
+type ConfirmBillParams = {
+  id: string;
+  venueId: number;
+  shiftId: string;
+  staffId: string;
+  /** What the waiter saw: a bill that is anything else now is refused. */
+  expectedDueCzk?: number;
+  expectedMethod?: "CARD" | "CASH";
+  expectedPayerSessionId?: string | null;
+};
 
-  const closed = await prisma.guestSession.updateMany({
-    where: { id: { in: openSessions.map((session) => session.id) }, endedAt: null },
-    data: { endedAt: new Date() },
+/**
+ * The money is in: a PENDING bill becomes CONFIRMED, the payer's cashback
+ * comes off it (if asked) and 10% of what was paid is credited to them. The
+ * whole table paid → the visit is over: its sessions end with it. Runs in the
+ * caller's transaction — every write of it commits, or none.
+ */
+async function confirmBill(tx: Prisma.TransactionClient, params: ConfirmBillParams) {
+  const { id, venueId, shiftId, staffId } = params;
+  // Lock order (as everywhere a bill is written): the table row, the shift,
+  // then the bill. A re-issue of this bill, a second confirm or a move of
+  // lines off / onto this table waits here and then sees what this one committed.
+  const head = await tx.paymentRequest.findUnique({
+    where: { id },
+    select: { tableId: true, table: { select: { venueId: true } } },
   });
-  return closed.count > 0;
+  if (!head || head.table.venueId !== venueId) {
+    throw new HttpError(404, "PAYMENT_NOT_FOUND", "Payment request not found");
+  }
+  await tx.$queryRaw`SELECT id FROM "Table" WHERE id = ${head.tableId} FOR NO KEY UPDATE`;
+  // A shift being closed waits for this payment (its report counts it), or
+  // this payment finds it closed.
+  await lockOpenShift(tx, shiftId, SHIFT_CLOSED_TEXT);
+  await tx.$queryRaw`SELECT id FROM "PaymentRequest" WHERE id = ${id} FOR UPDATE`;
+
+  // Re-read inside the lock.
+  const pr = await tx.paymentRequest.findUnique({
+    where: { id },
+    select: {
+      id: true,
+      status: true,
+      sessionId: true,
+      tableId: true,
+      method: true,
+      billTotalCzk: true,
+      tipCzk: true,
+      itemsJson: true,
+      useLoyalty: true,
+      table: { select: { venueId: true } },
+      session: { select: { shiftId: true, userId: true } },
+    },
+  });
+
+  if (!pr || pr.table.venueId !== venueId) throw new HttpError(404, "PAYMENT_NOT_FOUND", "Payment request not found");
+  if (pr.status !== "PENDING") {
+    throw new HttpError(409, "PAYMENT_NOT_PENDING", "Payment request is not pending");
+  }
+  // A bill of an earlier shift is never confirmed into this one.
+  if (pr.session.shiftId !== shiftId) {
+    throw new HttpError(409, "PAYMENT_WRONG_SHIFT", "Счёт относится к другой смене");
+  }
+  // The guest switched card ↔ cash, or the bill went to another payer, since
+  // the waiter's screen was loaded.
+  if (
+    (params.expectedMethod !== undefined && params.expectedMethod !== pr.method) ||
+    (!!params.expectedPayerSessionId && params.expectedPayerSessionId !== pr.sessionId)
+  ) {
+    throw new HttpError(409, "BILL_CHANGED", BILL_CHANGED_TEXT);
+  }
+
+  const selectedItems = parsePaymentItemsJson(pr.itemsJson);
+
+  // Never collect a line twice: every line of this bill must still be
+  // unpaid (ordered − already confirmed in this shift), and still this table's.
+  const stale = await staleBillLines(tx, { tableId: pr.tableId, shiftId, lines: selectedItems });
+  if (stale === "changed") {
+    throw new HttpError(409, "ITEM_CHANGED", "Позиции счёта изменились — отмените счёт и выставьте заново");
+  }
+  if (stale === "paid") {
+    throw new HttpError(409, "ITEM_ALREADY_PAID", "Часть счёта уже оплачена — отмените счёт и выставьте заново");
+  }
+  const userId = pr.session.userId;
+  const now = new Date();
+
+  // The payer's cashback rows stay locked to the end: two confirmations (the
+  // same guest settling at two tables at once) or an admin write-off never
+  // spend the same balance.
+  const cashbackRows = userId ? await lockCashback(tx, userId, venueId) : [];
+  const { billTotalCzk, loyaltyAppliedCzk, amountCzk, tipCzk, dueCzk } = billDue({
+    billTotalCzk: billTotalOf(pr),
+    useLoyalty: pr.useLoyalty,
+    availableCashbackCzk: summarizeLoyalty(cashbackRows, now).availableCzk,
+    tipCzk: pr.tipCzk,
+  });
+
+  // The waiter collected what the table screen showed; if the bill (lines,
+  // tip, the guest's cashback) changed since, nothing is confirmed.
+  if (params.expectedDueCzk !== undefined && params.expectedDueCzk !== dueCzk) {
+    throw new HttpError(409, "BILL_CHANGED", BILL_CHANGED_TEXT);
+  }
+
+  // Guarded write against a double confirm (two taps, two phones): only the
+  // transaction that flips PENDING → CONFIRMED goes on to the cashback.
+  const guard = await tx.paymentRequest.updateMany({
+    where: { id: pr.id, status: "PENDING" },
+    data: {
+      status: "CONFIRMED",
+      confirmedAt: now,
+      confirmedByStaffId: staffId,
+      loyaltyAppliedCzk,
+    },
+  });
+  if (guard.count !== 1) {
+    throw new HttpError(409, "PAYMENT_NOT_PENDING", "Payment request is not pending");
+  }
+
+  const updated = await tx.paymentRequest.findUniqueOrThrow({ where: { id: pr.id } });
+
+  // The tip is stored with the payment for receipts and reports, outside amountCzk.
+  const confirmation = await tx.paymentConfirmation.create({
+    data: {
+      paymentRequestId: pr.id,
+      venueId,
+      staffId,
+      userId,
+      method: pr.method,
+      billTotalCzk,
+      amountCzk,
+      loyaltyAppliedCzk,
+      tipCzk,
+      itemsJson: selectedItems,
+    },
+  });
+
+  if (loyaltyAppliedCzk > 0) {
+    await spendCashback(tx, cashbackRows, loyaltyAppliedCzk, { now, confirmationId: confirmation.id });
+  }
+
+  const earned = userId ? cashbackFor(amountCzk) : 0;
+  const loyalty =
+    userId && earned > 0
+      ? await tx.loyaltyTransaction.create({
+          data: {
+            venueId,
+            userId,
+            staffId,
+            paymentConfirmationId: confirmation.id,
+            baseAmountCzk: amountCzk,
+            cashbackCzk: earned,
+            // Usable from the next day.
+            availableAt: nextPragueMidnight(now),
+          },
+        })
+      : null;
+
+  // Strict close: the whole table paid ends the visit in this same commit.
+  const closed = await closeOpenSessions(tx, {
+    tableId: pr.tableId,
+    shiftId,
+    requirePayment: true,
+    endedAt: now,
+  });
+
+  return { updated, confirmation, loyalty, loyaltyAppliedCzk, tableClosed: !!closed?.length };
+}
+
+/**
+ * After the commit. The whole table paid closed it (confirmBill): a guest who
+ * wants more scans the QR again and starts a new bill. A part of the bill paid
+ * (split between people) leaves the table open until the rest is paid.
+ */
+function announceBillConfirmed(venueId: number, paymentId: string, tableId: number, tableClosed: boolean) {
+  emitGuestEvent(tableId, tableClosed ? "session-ended" : "payment-confirmed");
+  emitStaffEvent(venueId, { kind: "DATA_CHANGED" });
+
+  void notifyGuestPayment(paymentId, "confirmed").catch((e) => {
+    console.warn("guest push notifyGuestPayment(confirmed) failed", e);
+  });
 }
 
 staffDashboardRouter.post(
@@ -1920,269 +1812,17 @@ staffDashboardRouter.post(
   validate(ConfirmPaymentSchema),
   asyncHandler(async (req, res) => {
     const venueId = req.staff!.venueId;
-    const role = req.staff!.role;
-    const shift = await getActiveShiftOrThrow(venueId);
+    requirePayments(req.staff!.role);
+    const shift = await getOpenShiftOrThrow(venueId);
 
-    if (!canHandlePayments(role)) {
-      throw new HttpError(403, "FORBIDDEN", "This role cannot confirm payments");
-    }
-
-    const staffId = req.staff!.staffId;
     const { id } = IdParamSchema.parse(req.params);
-    const { expectedDueCzk } = req.body as z.infer<typeof ConfirmPaymentSchema>;
+    const body = req.body as z.infer<typeof ConfirmPaymentSchema>;
 
-    const result = await prisma.$transaction(async (tx) => {
-      // Lock order (as everywhere a bill is written): the table row, then the
-      // bill. A re-issue of this bill, a second confirm or a move of lines
-      // off / onto this table waits here and then sees what this one committed.
-      const head = await tx.paymentRequest.findUnique({
-        where: { id },
-        select: { tableId: true, table: { select: { venueId: true } } },
-      });
-      if (!head || head.table.venueId !== venueId) {
-        throw new HttpError(404, "PAYMENT_NOT_FOUND", "Payment request not found");
-      }
-      await tx.$queryRaw`SELECT id FROM "Table" WHERE id = ${head.tableId} FOR NO KEY UPDATE`;
-      await tx.$queryRaw`SELECT id FROM "PaymentRequest" WHERE id = ${id} FOR UPDATE`;
-
-      // Re-read inside the lock.
-      const pr = await tx.paymentRequest.findUnique({
-        where: { id },
-        select: {
-          id: true,
-          status: true,
-          sessionId: true,
-          tableId: true,
-          method: true,
-          billTotalCzk: true,
-          tipCzk: true,
-          itemsJson: true,
-          useLoyalty: true,
-          table: {
-            select: {
-              venueId: true,
-            },
-          },
-          session: {
-            select: {
-              shiftId: true,
-              userId: true,
-            },
-          },
-        },
-      });
-
-      if (!pr) throw new HttpError(404, "PAYMENT_NOT_FOUND", "Payment request not found");
-      if (pr.table.venueId !== venueId) throw new HttpError(404, "PAYMENT_NOT_FOUND", "Payment request not found");
-
-      if (pr.status !== "PENDING") {
-        throw new HttpError(409, "PAYMENT_NOT_PENDING", "Payment request is not pending");
-      }
-      // A bill of an earlier shift is never confirmed into this one.
-      if (pr.session?.shiftId !== shift.id) {
-        throw new HttpError(409, "PAYMENT_WRONG_SHIFT", "Счёт относится к другой смене");
-      }
-
-      const selectedItems = parsePaymentItemsJson(pr.itemsJson);
-
-      // Never collect a line twice: every line of this bill must still be
-      // unpaid (ordered − already confirmed in this shift). Catches a bill
-      // computed just before another one for the same lines was confirmed.
-      if (selectedItems.length > 0) {
-        const billQty = new Map<string, number>();
-        for (const line of selectedItems) {
-          billQty.set(line.orderItemId, (billQty.get(line.orderItemId) ?? 0) + line.qty);
-        }
-        const ordered = await tx.orderItem.findMany({
-          where: { id: { in: Array.from(billQty.keys()) } },
-          select: { id: true, qty: true, order: { select: { tableId: true, status: true } } },
-        });
-        // A line moved to another table (or removed, or its order cancelled)
-        // after the bill was computed is no longer this table's to collect.
-        const orderOf = new Map(ordered.map((row) => [row.id, row.order]));
-        for (const orderItemId of billQty.keys()) {
-          const order = orderOf.get(orderItemId);
-          if (!order || order.tableId !== pr.tableId || order.status === "CANCELLED") {
-            throw new HttpError(409, "ITEM_CHANGED", "Позиции счёта изменились — отмените счёт и выставьте заново");
-          }
-        }
-        const confirmedAtTable = await tx.paymentRequest.findMany({
-          where: { tableId: pr.tableId, status: "CONFIRMED", session: { shiftId: shift.id } },
-          select: { status: true, itemsJson: true, confirmation: { select: { itemsJson: true } } },
-        });
-        const orderedQty = new Map(ordered.map((row) => [row.id, row.qty]));
-        const paidQty = paidQtyByOrderItemId(confirmedAtTable);
-        for (const [orderItemId, qty] of billQty) {
-          const unpaid = (orderedQty.get(orderItemId) ?? 0) - (paidQty.get(orderItemId) ?? 0);
-          if (qty > unpaid) {
-            throw new HttpError(409, "ITEM_ALREADY_PAID", "Часть счёта уже оплачена — отмените счёт и выставьте заново");
-          }
-        }
-      }
-      const billTotalCzk = pr.billTotalCzk || selectedItems.reduce((sum, item) => sum + item.totalCzk, 0);
-      // Tip rides along untouched: not part of amountCzk (cashback base and
-      // venue revenue), stored on the confirmation for receipts and reports.
-      const tipCzk = Math.max(Number(pr.tipCzk ?? 0), 0);
-      const userId = pr.session?.userId ?? null;
-
-      // CORRECTNESS: lock this user's loyalty rows for the rest of the
-      // transaction so two concurrent confirmations (e.g. the same guest
-      // settling at two tables at once) cannot both redeem the same cashback
-      // balance. The second confirm blocks on the row lock until the first
-      // commits, then reads the already-updated balances below.
-      let loyaltyTxns: Array<{
-        id: string;
-        createdAt: Date;
-        cashbackCzk: number;
-        redeemedAmountCzk: number;
-        availableAt: Date;
-      }> = [];
-      if (userId) {
-        await tx.$queryRaw`SELECT id FROM "LoyaltyTransaction" WHERE "userId" = ${userId} AND "venueId" = ${venueId} FOR UPDATE`;
-        loyaltyTxns = await tx.loyaltyTransaction.findMany({
-          where: { userId, venueId },
-          select: {
-            id: true,
-            createdAt: true,
-            cashbackCzk: true,
-            redeemedAmountCzk: true,
-            availableAt: true,
-          },
-        });
-      }
-
-      const loyaltySummary = summarizeLoyalty(loyaltyTxns);
-      const { loyaltyAppliedCzk, amountCzk, dueCzk } = billDue({
-        billTotalCzk,
-        useLoyalty: !!pr.useLoyalty,
-        availableCashbackCzk: loyaltySummary.availableCzk,
-        tipCzk,
-      });
-
-      // The waiter collected what the table screen showed; if the bill (lines,
-      // tip, the guest's cashback) changed since, nothing is confirmed.
-      if (expectedDueCzk !== undefined && expectedDueCzk !== dueCzk) {
-        throw new HttpError(409, "BILL_CHANGED", "Счёт изменился — проверьте сумму");
-      }
-
-      if (amountCzk < 0) {
-        throw new HttpError(409, "PAYMENT_ALREADY_SETTLED", "Payment is already settled");
-      }
-
-      // Atomic guard against a double-confirm race (двойной клик / две вкладки):
-      // only the transaction that actually flips PENDING→CONFIRMED proceeds to
-      // redeem loyalty / grant cashback. A concurrent one matches 0 rows and aborts.
-      const guard = await tx.paymentRequest.updateMany({
-        where: { id: pr.id, status: "PENDING" },
-        data: {
-          status: "CONFIRMED",
-          confirmedAt: new Date(),
-          confirmedByStaffId: staffId,
-          loyaltyAppliedCzk,
-        },
-      });
-
-      if (guard.count !== 1) {
-        throw new HttpError(409, "PAYMENT_NOT_PENDING", "Payment request is not pending");
-      }
-
-      const updated = await tx.paymentRequest.findUnique({ where: { id: pr.id } });
-
-      const confirmation = await tx.paymentConfirmation.upsert({
-        where: { paymentRequestId: pr.id },
-        update: { billTotalCzk, amountCzk, loyaltyAppliedCzk, tipCzk, itemsJson: selectedItems },
-        create: {
-          paymentRequestId: pr.id,
-          venueId,
-          staffId,
-          userId: pr.session?.userId ?? null,
-          method: pr.method,
-          billTotalCzk,
-          amountCzk,
-          loyaltyAppliedCzk,
-          tipCzk,
-          itemsJson: selectedItems,
-        },
-      });
-
-      if (loyaltyAppliedCzk > 0) {
-        let remainingToRedeem = loyaltyAppliedCzk;
-        const availableTxns = [...loyaltyTxns]
-          .filter((txn: any) => effectiveAvailableAt(txn).getTime() <= Date.now())
-          .map((txn: any) => ({
-            ...txn,
-            remaining: Math.max(txn.cashbackCzk - (txn.redeemedAmountCzk ?? 0), 0),
-          }))
-          .filter((txn: any) => txn.remaining > 0)
-          .sort((a: any, b: any) => effectiveAvailableAt(a).getTime() - effectiveAvailableAt(b).getTime());
-
-        for (const txn of availableTxns) {
-          if (remainingToRedeem <= 0) break;
-          const take = Math.min(txn.remaining, remainingToRedeem);
-
-          await tx.loyaltyTransaction.update({
-            where: { id: txn.id },
-            data: {
-              redeemedAmountCzk: (txn.redeemedAmountCzk ?? 0) + take,
-              redeemedAt: new Date(),
-              redeemedInPaymentConfirmationId: confirmation.id,
-            },
-          });
-
-          remainingToRedeem -= take;
-        }
-      }
-
-      let loyaltyTxn = null;
-
-      if (userId && amountCzk > 0) {
-        const cashbackCzk = Math.floor((amountCzk * CASHBACK_PERCENT) / 100);
-        loyaltyTxn =
-          cashbackCzk > 0
-            ? await tx.loyaltyTransaction.upsert({
-                where: { paymentConfirmationId: confirmation.id },
-                update: {
-                  baseAmountCzk: amountCzk,
-                  cashbackCzk,
-                  availableAt: nextPragueMidnight(new Date()),
-                },
-                create: {
-                  venueId,
-                  userId,
-                  staffId,
-                  paymentConfirmationId: confirmation.id,
-                  baseAmountCzk: amountCzk,
-                  cashbackCzk,
-                  availableAt: nextPragueMidnight(new Date()),
-                },
-              })
-            : null;
-      }
-
-      return { updated, confirmation, loyalty: loyaltyTxn, loyaltyAppliedCzk };
-    }, { timeout: 15000, maxWait: 5000 });
-
-    // The whole table is paid → the visit is over: the table closes now, for
-    // every phone at it and for a table opened by staff. A guest who wants
-    // more scans the QR again and starts a new bill. A part of the bill paid
-    // (split between people) leaves the table open until the rest is paid.
-    const paidTableId = result.updated?.tableId;
-    const paidSessionId = result.updated?.sessionId;
-    const tableClosed =
-      typeof paidTableId === "number" && typeof paidSessionId === "string"
-        ? await closeTableIfFullyPaid(paidTableId, paidSessionId).catch((e) => {
-            // The payment itself is saved; the post-payment sweep frees the table later.
-            console.warn("closeTableIfFullyPaid failed", e);
-            return false;
-          })
-        : false;
-
-    emitGuestEvent(paidTableId, tableClosed ? "session-ended" : "payment-confirmed");
-    emitStaffEvent(venueId, { kind: "DATA_CHANGED" });
-
-    void notifyGuestPayment(id, "confirmed").catch((e) => {
-      console.warn("guest push notifyGuestPayment(confirmed) failed", e);
-    });
+    const { tableClosed, ...result } = await prisma.$transaction(
+      (tx) => confirmBill(tx, { ...body, id, venueId, shiftId: shift.id, staffId: req.staff!.staffId }),
+      { timeout: 15000, maxWait: 5000 }
+    );
+    announceBillConfirmed(venueId, id, result.updated.tableId, tableClosed);
 
     res.json({ ok: true, ...result, tableClosed });
   })
@@ -2192,34 +1832,16 @@ staffDashboardRouter.post(
   "/payments/:id/cancel",
   asyncHandler(async (req, res) => {
     const venueId = req.staff!.venueId;
-    const role = req.staff!.role;
-    await getActiveShiftOrThrow(venueId);
-
-    if (!canHandlePayments(role)) {
-      throw new HttpError(403, "FORBIDDEN", "This role cannot cancel payments");
-    }
+    requirePayments(req.staff!.role);
+    await getOpenShiftOrThrow(venueId);
 
     const { id } = IdParamSchema.parse(req.params);
 
     const payment = await prisma.paymentRequest.findUnique({
       where: { id },
-      select: {
-        id: true,
-        session: {
-          select: {
-            shiftId: true,
-            table: {
-              select: {
-                venueId: true,
-              },
-            },
-          },
-        },
-      },
+      select: { id: true, table: { select: { venueId: true } } },
     });
-
-    if (!payment) throw new HttpError(404, "PAYMENT_NOT_FOUND", "Payment request not found");
-    if (payment.session?.table.venueId !== venueId) {
+    if (!payment || payment.table.venueId !== venueId) {
       throw new HttpError(404, "PAYMENT_NOT_FOUND", "Payment request not found");
     }
 
@@ -2236,7 +1858,7 @@ staffDashboardRouter.post(
     }
     const updated = await prisma.paymentRequest.findUniqueOrThrow({ where: { id: payment.id } });
 
-    emitGuestEvent(updated?.tableId, "payment-cancelled");
+    emitGuestEvent(updated.tableId, "payment-cancelled");
     emitStaffEvent(venueId, { kind: "DATA_CHANGED" });
 
     void notifyGuestPayment(payment.id, "cancelled").catch((e) => {

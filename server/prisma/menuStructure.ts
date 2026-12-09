@@ -44,6 +44,7 @@ const HOOKAH: Array<[string, number]> = [
 	["EXTRA", 3],
 ];
 
+/** The menu categories the seed creates for every venue (a fresh development database). */
 export function defaultMenuCategoryDefinitions(): MenuCategoryDefinition[] {
 	return [
 		...DISHES.map(([name, sort]) => ({

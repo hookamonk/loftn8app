@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { z } from "zod";
 import { asyncHandler } from "../../utils/asyncHandler";
 import { HttpError } from "../../utils/httpError";
 import { prisma } from "../../db/prisma";
@@ -11,18 +12,25 @@ import { buildShiftReport, listShiftSummaries } from "./shiftReport.service";
  * for the admin across all venues.
  *
  *   GET /staff/reports/shifts            manager: own venue · admin: ?venue=
+ *                                        ?limit=1…60: only as many as the screen shows
  *   GET /staff/reports/shifts/:id        one shift (an open one is live)
  */
 export const staffReportsRouter = Router();
 staffReportsRouter.use(requireStaffAuth);
 staffReportsRouter.use(requireStaffRole(["MANAGER", "ADMIN"]));
 
+const ListQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(60).optional(),
+});
+
 staffReportsRouter.get(
   "/shifts",
   asyncHandler(async (req, res) => {
+    const parsed = ListQuerySchema.safeParse(req.query);
+    if (!parsed.success) throw new HttpError(400, "INVALID_INPUT", "limit: от 1 до 60");
     const isAdmin = req.staff!.role === "ADMIN";
     const venueIds = isAdmin ? (await resolveVenueScope(req.query.venue)).venueIds : [req.staff!.venueId];
-    const shifts = await listShiftSummaries(venueIds, isAdmin ? 90 : 30);
+    const shifts = await listShiftSummaries(venueIds, parsed.data.limit ?? (isAdmin ? 90 : 30));
     res.json({ ok: true, shifts });
   })
 );

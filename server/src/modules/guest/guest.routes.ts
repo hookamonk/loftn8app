@@ -1,20 +1,27 @@
-import { Router } from "express";
+import { Router, type Request } from "express";
+import type { Prisma } from "@prisma/client";
 import { z } from "zod";
-import jwt from "jsonwebtoken";
-import type { CallStatus, CallType, OrderStatus, PaymentMethod, PaymentStatus } from "@prisma/client";
-import { env } from "../../config/env";
 import { prisma } from "../../db/prisma";
 import { asyncHandler } from "../../utils/asyncHandler";
 import { HttpError } from "../../utils/httpError";
 import { validate } from "../../middleware/validate";
-import { guestSessionAuth } from "../../middleware/auth/guestSession";
+import { rateLimit } from "../../middleware/rateLimit";
+import {
+  bindCookieUser,
+  clearGuestSessionCookie,
+  guestSessionAuth,
+  guestSessionSelect,
+  guestTableSelect,
+  issueGuestSessionCookie,
+  lookupGuestSession,
+  type GuestSessionRow,
+} from "../../middleware/auth/guestSession";
+import { findCookieUser } from "../../middleware/auth/userCookie";
 import { CASHBACK_PERCENT, summarizeLoyalty } from "../../utils/loyalty";
 import { latestLegacyPaymentCutoff, paidQtyByOrderItemId, parsePaymentItemsJson } from "../payments/paymentAllocation";
-import { expireGuestSessionIfInactiveAfterPayment, getGuestSessionClosureState, paymentConfirmedAt } from "./sessionExpiry";
+import { getGuestSessionClosureState, paymentConfirmedAt } from "./sessionExpiry";
 import {
   buildInternalTableCode,
-  normalizeVenueSlug,
-  resolveVenueSlug,
   venueCandidateSlugs,
   publicTableCode,
   publicVenueSlug,
@@ -24,9 +31,9 @@ import {
 import { branchTables, normalizeTableSlugInput } from "../../config/tables";
 import { addGuestClient } from "./guestEvents";
 import { guestPushRouter } from "./guestPush.routes";
-import { attachSessionToActiveShiftIfNeeded } from "../staff/shiftCache";
-import { clearAuthCookie, setAuthCookie } from "../../utils/cookies";
-import { findActiveVenue } from "../../utils/venue";
+import { attachSessionToActiveShiftIfNeeded, getOpenShift } from "../staff/shiftCache";
+import { emitStaffEvent } from "../staff/staffEvents";
+import { requireActiveVenue } from "../../utils/venue";
 
 export const guestRouter = Router();
 
@@ -40,7 +47,7 @@ guestRouter.get(
   "/events",
   guestSessionAuth,
   (req, res) => {
-    const tableId = req.guestSession!.tableId;
+    const session = req.guestSession!;
 
     res.status(200);
     res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
@@ -52,7 +59,7 @@ guestRouter.get(
     res.write("retry: 3000\n\n");
     res.write(`event: ready\ndata: ${JSON.stringify({ at: Date.now() })}\n\n`);
 
-    const remove = addGuestClient(tableId, res);
+    const remove = addGuestClient(session.tableId, session.id, res);
     req.on("close", () => {
       remove();
       res.end();
@@ -61,27 +68,30 @@ guestRouter.get(
 );
 
 const CreateSessionSchema = z.object({
-  tableCode: z.string().min(1),
-  venueSlug: z.string().min(1).optional(),
+  tableCode: z.string().min(1).max(64),
+  venueSlug: z.string().min(1).max(64).optional(),
 });
 
-function requestVenueSlug(req: any) {
+// Anyone can open a table — its QR code hangs on it. Counted per address and
+// generous: the whole room shares the venue Wi-Fi (and the site's proxy), and
+// a party of twenty scans at once.
+const openSessionLimiter = rateLimit({
+  windowMs: 15 * 60_000,
+  max: 600,
+  keyPrefix: "guest-session",
+  message: "Too many attempts. Please wait a few minutes.",
+});
+
+// A table this full of open visits is being flooded (a script opening it
+// again and again): the oldest visits nobody uses make room for a new one.
+const MAX_OPEN_SESSIONS_PER_TABLE = 30;
+
+function requestVenueSlug(req: Request) {
   return String(req.headers["x-venue-slug"] ?? req.body?.venueSlug ?? req.query?.venueSlug ?? "").trim();
 }
 
-async function resolveVenue(rawVenueSlug?: string | null) {
-  // A venue name we don't know is a broken link, not Žižkov.
-  if (String(rawVenueSlug ?? "").trim() && !resolveVenueSlug(rawVenueSlug)) {
-    throw new HttpError(404, "VENUE_NOT_FOUND", "Venue not found");
-  }
-  const exact = await findActiveVenue(rawVenueSlug);
-  if (exact) return exact;
-
-  throw new HttpError(404, "VENUE_NOT_FOUND", "Venue not found");
-}
-
-async function resolveTableByCode(rawTableCode: string, rawVenueSlug?: string | null) {
-  const venue = await resolveVenue(rawVenueSlug);
+async function resolveTableByCode(rawTableCode: string, rawVenueSlug: string) {
+  const venue = await requireActiveVenue(rawVenueSlug);
   const parsed = normalizeTableSlugInput(rawTableCode);
   if (!parsed) return null;
 
@@ -99,15 +109,7 @@ async function resolveTableByCode(rawTableCode: string, rawVenueSlug?: string | 
         ...(exactCodes.length ? [{ code: { in: exactCodes } }] : []),
       ],
     },
-    select: {
-      id: true,
-      code: true,
-      label: true,
-      displayName: true,
-      slug: true,
-      venueId: true,
-      venue: { select: { slug: true, name: true } },
-    },
+    select: guestTableSelect,
   });
   if (existing) return existing;
 
@@ -134,31 +136,8 @@ async function resolveTableByCode(rawTableCode: string, rawVenueSlug?: string | 
       displayName: branchTable.displayName,
       slug: branchTable.slug,
     },
-    select: {
-      id: true,
-      code: true,
-      label: true,
-      displayName: true,
-      slug: true,
-      venueId: true,
-      venue: { select: { slug: true, name: true } },
-    },
+    select: guestTableSelect,
   });
-}
-
-async function resolveUserFromCookie(req: any) {
-  const uid = (req.cookies?.uid as string | undefined) ?? undefined;
-  if (!uid) return null;
-
-  try {
-    const payload = jwt.verify(uid, env.JWT_USER_SECRET) as { userId: string };
-    return prisma.user.findUnique({
-      where: { id: payload.userId },
-      select: { id: true },
-    });
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -168,477 +147,191 @@ async function resolveUserFromCookie(req: any) {
  * until it is settled. Ending it anyway made the table look free with unpaid
  * lines on it, and the next guests' first order pulled those lines into their
  * bill (a staff order appends to the table's open order).
+ * Decided under the table's row lock, as every close: an order sent to that
+ * table at the same moment lands either before the check or after the close.
  */
 async function endSessionIfSettled(sessionId: string) {
-  const closure = await getGuestSessionClosureState(sessionId);
-  if ("missing" in closure || "ended" in closure || !closure.eligible) return false;
-  const ended = await prisma.guestSession.updateMany({
-    where: { id: sessionId, endedAt: null },
-    data: { endedAt: new Date() },
+  const endedAtVenue = await prisma.$transaction(async (tx) => {
+    const row = await tx.guestSession.findUnique({
+      where: { id: sessionId },
+      select: { tableId: true, endedAt: true, table: { select: { venueId: true } } },
+    });
+    if (!row || row.endedAt) return null;
+    await tx.$queryRaw`SELECT id FROM "Table" WHERE id = ${row.tableId} FOR NO KEY UPDATE`;
+    const closure = await getGuestSessionClosureState(sessionId, undefined, tx);
+    if ("missing" in closure || "ended" in closure || !closure.eligible) return null;
+    const ended = await tx.guestSession.updateMany({
+      where: { id: sessionId, endedAt: null },
+      data: { endedAt: new Date() },
+    });
+    return ended.count > 0 ? row.table.venueId : null;
   });
-  return ended.count > 0;
+  // The table may be free now.
+  if (endedAtVenue !== null) emitStaffEvent(endedAtVenue, { kind: "DATA_CHANGED" });
 }
 
-async function closePreviousSessionFromCookie(req: any) {
-  const gsid = (req.cookies?.gsid as string | undefined) ?? undefined;
-  if (!gsid) return;
+/**
+ * Past the cap, visits at the table that nobody uses (no account, no order,
+ * no call, no bill) end before a new one opens — just enough to get below it.
+ * First those outside the open shift (left from a scan while no shift was
+ * open), then the NEWEST of the shift: a flood of scans ends its own visits,
+ * while a table staff opened («Открыть стол») and the guests already reading
+ * the menu stay. Under the table's row lock, so a staff order to such a visit
+ * lands first and keeps it.
+ */
+async function makeRoomAtTable(table: { id: number; venueId: number }, openShiftId: string | null) {
+  const open = await prisma.guestSession.count({ where: { tableId: table.id, endedAt: null } });
+  if (open < MAX_OPEN_SESSIONS_PER_TABLE) return;
 
-  try {
-    const payload = jwt.verify(gsid, env.JWT_GUEST_SESSION_SECRET) as { sessionId: string };
-    await endSessionIfSettled(payload.sessionId);
-  } catch {
-    // ignore stale cookie
-  }
-}
+  const endedCount = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Table" WHERE id = ${table.id} FOR NO KEY UPDATE`;
+    // Counted again under the lock: another scan may have made room already.
+    const stillOpen = await tx.guestSession.count({ where: { tableId: table.id, endedAt: null } });
+    const excess = stillOpen - MAX_OPEN_SESSIONS_PER_TABLE + 1;
+    if (excess <= 0) return 0;
 
-async function resolveGuestSessionFromCookie(req: any) {
-  req.__guestSessionExpired = false;
-  req.__guestSessionBranchMismatch = false;
-  const gsid = (req.cookies?.gsid as string | undefined) ?? undefined;
-  if (!gsid) return null;
-
-  try {
-    const payload = jwt.verify(gsid, env.JWT_GUEST_SESSION_SECRET) as { sessionId: string };
-    const session = await prisma.guestSession.findUnique({
-      where: { id: payload.sessionId },
-      include: {
-        table: {
-          select: {
-            id: true,
-            code: true,
-            label: true,
-            displayName: true,
-            slug: true,
-            venueId: true,
-            venue: { select: { slug: true, name: true } },
-          },
-        },
-        shift: {
-          select: { id: true, status: true, openedAt: true, closedAt: true },
-        },
-      },
+    const unused = {
+      tableId: table.id,
+      endedAt: null,
+      userId: null,
+      orders: { none: {} },
+      calls: { none: {} },
+      payments: { none: {} },
+    } satisfies Prisma.GuestSessionWhereInput;
+    const outsideShift = await tx.guestSession.findMany({
+      where: openShiftId ? { ...unused, OR: [{ shiftId: null }, { shiftId: { not: openShiftId } }] } : unused,
+      orderBy: { startedAt: "asc" },
+      take: excess,
+      select: { id: true },
     });
+    const newestInShift =
+      openShiftId && outsideShift.length < excess
+        ? await tx.guestSession.findMany({
+            where: { ...unused, shiftId: openShiftId },
+            orderBy: { startedAt: "desc" },
+            take: excess - outsideShift.length,
+            select: { id: true },
+          })
+        : [];
 
-    if (!session || session.endedAt) {
-      req.__guestSessionExpired = true;
-      return null;
-    }
-
-    const requestedVenue = requestVenueSlug(req);
-    if (
-      requestedVenue &&
-      normalizeVenueSlug(session.table.venue?.slug ?? null) !== normalizeVenueSlug(requestedVenue)
-    ) {
-      req.__guestSessionBranchMismatch = true;
-      return null;
-    }
-
-    const expiry = await expireGuestSessionIfInactiveAfterPayment(session.id, {
-      id: session.id,
-      endedAt: session.endedAt,
-      startedAt: session.startedAt,
+    const ids = [...outsideShift, ...newestInShift].map((session) => session.id);
+    if (ids.length === 0) return 0;
+    const ended = await tx.guestSession.updateMany({
+      where: { id: { in: ids }, endedAt: null },
+      data: { endedAt: new Date() },
     });
-    if (expiry.expired) {
-      req.__guestSessionExpired = true;
-      return null;
-    }
-
-    const user = await resolveUserFromCookie(req);
-    if (user && session.userId !== user.id) {
-      return prisma.guestSession.update({
-        where: { id: session.id },
-        data: { userId: user.id },
-        include: {
-          table: {
-            select: {
-              id: true,
-              code: true,
-              label: true,
-              displayName: true,
-              slug: true,
-              venueId: true,
-              venue: { select: { slug: true, name: true } },
-            },
-          },
-          shift: {
-            select: { id: true, status: true, openedAt: true, closedAt: true },
-          },
-        },
-      });
-    }
-
-    return session;
-  } catch {
-    return null;
-  }
+    return ended.count;
+  });
+  // The staff table list may have lost a guest.
+  if (endedCount > 0) emitStaffEvent(table.venueId, { kind: "DATA_CHANGED" });
 }
 
-function toGuestSessionResponse(
-  session: {
-    id: string;
-    startedAt: Date;
-    table: {
-      id: number;
-      code: string;
-      label: string | null;
-      displayName?: string | null;
-      slug?: string | null;
-      venueId?: number | null;
-      venue?: { slug: string } | null;
-    };
-    shift?: { id: string; openedAt: Date } | { id: string; status: string; openedAt: Date; closedAt: Date | null } | null;
-  }
-) {
-  const publicCode = session.table.displayName ?? session.table.label ?? publicTableCode(session.table.code);
+type ShiftRef = { id: string; openedAt: Date } | null;
+
+/**
+ * The visit's shift as the app is sent it. An open visit belongs to the open
+ * shift (closing a shift ends its visits), so it comes from the shift the
+ * caller already has or the cached open shift — not one more query per call.
+ */
+async function visitShift(session: GuestSessionRow, openShift?: ShiftRef): Promise<ShiftRef> {
+  if (!session.shiftId) return null;
+  if (openShift?.id === session.shiftId) return openShift;
+  const cached = await getOpenShift(session.table.venueId);
+  if (cached?.id === session.shiftId) return { id: cached.id, openedAt: cached.openedAt };
+  return prisma.shift.findUnique({ where: { id: session.shiftId }, select: { id: true, openedAt: true } });
+}
+
+function toGuestSessionResponse(session: GuestSessionRow, shift: ShiftRef) {
+  const { table } = session;
+  const publicCode = table.displayName ?? table.label ?? publicTableCode(table.code);
   return {
     id: session.id,
     table: {
-      id: session.table.id,
+      id: table.id,
       code: publicCode,
-      label: session.table.displayName ?? session.table.label,
+      label: table.displayName ?? table.label,
       displayName: publicCode,
-      slug: session.table.slug ?? publicCode.toLowerCase().replace(/\s+/g, "-").replace(/\./g, "-"),
+      slug: table.slug ?? publicCode.toLowerCase().replace(/\s+/g, "-").replace(/\./g, "-"),
     },
     venue: {
-      id: session.table.venueId ?? null,
-      slug: publicVenueSlug(session.table.venue?.slug ?? null),
-      name: venueNameBySlug(session.table.venue?.slug ?? null),
-      shortName: venueShortNameBySlug(session.table.venue?.slug ?? null),
+      id: table.venueId,
+      slug: publicVenueSlug(table.venue.slug),
+      name: venueNameBySlug(table.venue.slug),
+      shortName: venueShortNameBySlug(table.venue.slug),
     },
-    shift: session.shift
-      ? {
-          id: session.shift.id,
-          openedAt: session.shift.openedAt,
-        }
-      : null,
+    shift,
     startedAt: session.startedAt,
-  };
-}
-
-function orderStatusView(status: OrderStatus) {
-  if (status === "NEW") {
-    return {
-      title: "Order sent",
-      description: "Your order was sent to the staff team and is waiting for confirmation.",
-      tone: "info" as const,
-      step: 1,
-    };
-  }
-
-  if (status === "ACCEPTED") {
-    return {
-      title: "Order accepted",
-      description: "The staff has accepted your order.",
-      tone: "success" as const,
-      step: 2,
-    };
-  }
-
-  if (status === "IN_PROGRESS") {
-    return {
-      title: "Preparing",
-      description: "Your order is being prepared right now.",
-      tone: "success" as const,
-      step: 3,
-    };
-  }
-
-  if (status === "DELIVERED") {
-    return {
-      title: "Ready",
-      description: "Your order is ready or already on the table.",
-      tone: "success" as const,
-      step: 4,
-    };
-  }
-
-  return {
-    title: "Cancelled",
-    description: "This order was cancelled by the staff.",
-    tone: "error" as const,
-    step: 0,
-  };
-}
-
-function callTypeLabel(type: CallType) {
-  if (type === "WAITER") return "Waiter";
-  if (type === "HOOKAH") return "Hookah service";
-  if (type === "BILL") return "Payment";
-  return "Message";
-}
-
-function callStatusView(type: CallType, status: CallStatus, message?: string | null) {
-  if (status === "NEW") {
-    return {
-      title: `${callTypeLabel(type)} requested`,
-      description:
-        type === "BILL"
-          ? "Your payment request was sent to the staff."
-          : "Your request was sent to the staff.",
-      tone: "info" as const,
-    };
-  }
-
-  if (status === "ACKED") {
-    return {
-      title: "On the way",
-      description:
-        type === "WAITER"
-          ? "A waiter has seen your request and is already coming to your table."
-          : type === "HOOKAH"
-          ? "A hookah specialist has seen your request and is already coming to your table."
-          : type === "BILL"
-          ? "Your payment request was accepted and a staff member is on the way."
-          : message
-          ? "Your message was seen and taken into work."
-          : "Your request was accepted by the staff.",
-      tone: "success" as const,
-    };
-  }
-
-  return {
-    title: "Done",
-    description:
-      type === "BILL"
-        ? "Your payment request was marked as completed."
-        : "This request was marked as completed by the staff.",
-    tone: "success" as const,
-  };
-}
-
-function paymentMethodLabel(method: PaymentMethod) {
-  return method === "CARD" ? "Card" : "Cash";
-}
-
-function paymentStatusView(
-  method: PaymentMethod,
-  status: PaymentStatus,
-  amountCzk?: number | null
-) {
-  if (status === "PENDING") {
-    return {
-      title: "Payment requested",
-      description: `Waiting for staff: ${paymentMethodLabel(method)}.`,
-      tone: "info" as const,
-    };
-  }
-
-  if (status === "CONFIRMED") {
-    return {
-      title: "Payment confirmed",
-      description: amountCzk ? `Confirmed for ${amountCzk} Kč.` : "The payment was confirmed by the staff.",
-      tone: "success" as const,
-    };
-  }
-
-  return {
-    title: "Payment cancelled",
-    description: "The staff cancelled this payment request. Please choose the payment method again.",
-    tone: "info" as const,
-  };
-}
-
-function orderRequestStatusView(status: CallStatus) {
-  if (status === "NEW") {
-    return {
-      title: "Waiter called",
-      description: "The staff can see your table and will come to take the order.",
-      tone: "info" as const,
-    };
-  }
-
-  if (status === "ACKED") {
-    return {
-      title: "Waiter is on the way",
-      description: "A staff member is heading to your table to take the order.",
-      tone: "success" as const,
-    };
-  }
-
-  return {
-    title: "Taken by staff",
-    description: "The order is being entered by the staff.",
-    tone: "success" as const,
   };
 }
 
 guestRouter.post(
   "/session",
+  openSessionLimiter,
   validate(CreateSessionSchema),
   asyncHandler(async (req, res) => {
-    const { tableCode: rawTableCode, venueSlug } = req.body as {
-      tableCode: string;
-      venueSlug?: string;
-    };
-
-    const requestedVenueSlug = venueSlug ?? requestVenueSlug(req);
-    const table = await resolveTableByCode(rawTableCode, requestedVenueSlug);
-
+    const body = req.body as z.infer<typeof CreateSessionSchema>;
+    const table = await resolveTableByCode(body.tableCode, body.venueSlug ?? requestVenueSlug(req));
     if (!table) {
       throw new HttpError(404, "TABLE_NOT_FOUND", "Table not found");
     }
 
-    const user = await resolveUserFromCookie(req);
     const shift = await prisma.shift.findFirst({
-      where: {
-        venueId: table.venueId,
-        status: "OPEN",
-      },
+      where: { venueId: table.venueId, status: "OPEN" },
       orderBy: { openedAt: "desc" },
       select: { id: true, openedAt: true },
     });
 
-    const existingSession = await resolveGuestSessionFromCookie(req);
-    if (existingSession && existingSession.table.id === table.id) {
-      const nextUserId = user?.id ?? existingSession.userId ?? null;
-      const nextShiftId = existingSession.shiftId ?? shift?.id ?? null;
-
-      const syncedSession =
-        nextUserId !== existingSession.userId || nextShiftId !== existingSession.shiftId
-          ? await prisma.guestSession.update({
-              where: { id: existingSession.id },
-              data: {
-                userId: nextUserId,
-                shiftId: nextShiftId,
-              },
-              include: {
-                table: {
-                  select: {
-                    id: true,
-                    code: true,
-                    label: true,
-                    displayName: true,
-                    slug: true,
-                    venueId: true,
-                    venue: { select: { slug: true, name: true } },
-                  },
-                },
-                shift: {
-                  select: { id: true, openedAt: true },
-                },
-              },
-            })
-          : {
-              id: existingSession.id,
-              startedAt: existingSession.startedAt,
-                table: {
-                  id: existingSession.table.id,
-                  code:
-                    existingSession.table.displayName ??
-                    existingSession.table.label ??
-                    publicTableCode(existingSession.table.code),
-                  label: existingSession.table.displayName ?? existingSession.table.label,
-                  displayName:
-                    existingSession.table.displayName ??
-                    existingSession.table.label ??
-                    publicTableCode(existingSession.table.code),
-                  slug:
-                    existingSession.table.slug ??
-                    publicTableCode(existingSession.table.code).toLowerCase(),
-                  venueId: existingSession.table.venueId,
-                  venue: existingSession.table.venue,
-                },
-              shift: existingSession.shift
-                ? {
-                    id: existingSession.shift.id,
-                    openedAt: existingSession.shift.openedAt,
-                  }
-                : null,
-            };
-
-      const token = jwt.sign(
-        { sessionId: existingSession.id },
-        env.JWT_GUEST_SESSION_SECRET,
-        { expiresIn: "24h" }
-      );
-
-      setAuthCookie(res, "gsid", token, 60 * 60 * 24);
-
-      return res.json({
-        ok: true,
-        session: toGuestSessionResponse(syncedSession),
-        reused: true,
-      });
+    // The visit this phone is on (any venue: the table decides).
+    const previous = await lookupGuestSession(req, "");
+    if (previous.kind === "ok") {
+      // The same table scanned again continues the visit.
+      if (previous.session.tableId === table.id) {
+        let { session } = await bindCookieUser(req, previous.session);
+        if (!session.shiftId && shift) {
+          session = await prisma.guestSession.update({
+            where: { id: session.id },
+            data: { shiftId: shift.id },
+            select: guestSessionSelect,
+          });
+        }
+        const sessionShiftRef = await visitShift(session, shift);
+        issueGuestSessionCookie(res, session.id);
+        return res.json({ ok: true, session: toGuestSessionResponse(session, sessionShiftRef), reused: true });
+      }
+      await endSessionIfSettled(previous.session.id);
     }
 
-    await closePreviousSessionFromCookie(req);
-
+    const signedIn = await findCookieUser(req, (id) =>
+      prisma.user.findUnique({ where: { id }, select: { id: true, sessionVersion: true } })
+    );
+    await makeRoomAtTable(table, shift?.id ?? null);
     const session = await prisma.guestSession.create({
       data: {
         tableId: table.id,
         shiftId: shift?.id ?? null,
-        userId: user?.id ?? null,
+        userId: signedIn?.user.id ?? null,
       },
-      include: {
-        table: {
-          select: {
-            id: true,
-            code: true,
-            label: true,
-            displayName: true,
-            slug: true,
-            venueId: true,
-            venue: { select: { slug: true, name: true } },
-          },
-        },
-        shift: {
-          select: { id: true, openedAt: true, status: true, closedAt: true },
-        },
-      },
+      select: guestSessionSelect,
     });
 
-    const token = jwt.sign(
-      { sessionId: session.id },
-      env.JWT_GUEST_SESSION_SECRET,
-      { expiresIn: "24h" }
-    );
-
-    setAuthCookie(res, "gsid", token, 60 * 60 * 24);
-
-    res.json({
-      ok: true,
-      session: toGuestSessionResponse(session),
-      reused: false,
-    });
+    issueGuestSessionCookie(res, session.id);
+    res.json({ ok: true, session: toGuestSessionResponse(session, shift), reused: false });
   })
 );
 
 guestRouter.get(
   "/me",
   asyncHandler(async (req, res) => {
-    const session = await resolveGuestSessionFromCookie(req);
-    if (!session) {
-      if (req.__guestSessionExpired || req.__guestSessionBranchMismatch) {
-        clearAuthCookie(res, "gsid");
-      }
-      return res.json({
-        ok: false,
-        session: null,
-        expired: Boolean(req.__guestSessionExpired),
-      });
+    const lookup = await lookupGuestSession(req, requestVenueSlug(req));
+    if (lookup.kind === "bad-venue") throw new HttpError(400, "INVALID_BRANCH", "Invalid branch");
+    if (lookup.kind !== "ok") {
+      // An ended visit, or one in another venue than the app shows: the cookie goes.
+      if (lookup.kind === "ended" || lookup.kind === "other-venue") clearGuestSessionCookie(res);
+      return res.json({ ok: false, session: null, expired: lookup.kind === "ended" });
     }
 
-    res.json({
-      ok: true,
-      session: {
-        id: session.id,
-        table: {
-          id: session.table.id,
-          code: session.table.displayName ?? session.table.label ?? publicTableCode(session.table.code),
-          label: session.table.displayName ?? session.table.label,
-          displayName: session.table.displayName ?? session.table.label ?? publicTableCode(session.table.code),
-          slug: session.table.slug ?? publicTableCode(session.table.code).toLowerCase(),
-        },
-        venue: {
-          id: session.table.venueId ?? null,
-          slug: publicVenueSlug(session.table.venue?.slug ?? null),
-          name: venueNameBySlug(session.table.venue?.slug ?? null),
-          shortName: venueShortNameBySlug(session.table.venue?.slug ?? null),
-        },
-        shift: session.shift ?? null,
-        startedAt: session.startedAt,
-      },
-    });
+    const { session } = await bindCookieUser(req, lookup.session);
+    res.json({ ok: true, session: toGuestSessionResponse(session, await visitShift(session)) });
   })
 );
 
@@ -656,11 +349,7 @@ guestRouter.get(
 
     const [orders, calls, payments, loyaltyTransactions, orderRequest] = await Promise.all([
       prisma.order.findMany({
-        where: {
-          tableId: session.tableId,
-          table: { venueId: session.table.venueId },
-          ...feedScope,
-        },
+        where: { tableId: session.tableId, ...feedScope },
         orderBy: { createdAt: "desc" },
         select: {
           id: true,
@@ -682,10 +371,7 @@ guestRouter.get(
         },
       }),
       prisma.staffCall.findMany({
-        where: {
-          sessionId: session.id,
-          table: { venueId: session.table.venueId },
-        },
+        where: { sessionId: session.id },
         orderBy: { createdAt: "desc" },
         select: {
           id: true,
@@ -697,11 +383,7 @@ guestRouter.get(
         },
       }),
       prisma.paymentRequest.findMany({
-        where: {
-          tableId: session.tableId,
-          table: { venueId: session.table.venueId },
-          ...feedScope,
-        },
+        where: { tableId: session.tableId, ...feedScope },
         orderBy: { createdAt: "desc" },
         select: {
           id: true,
@@ -714,12 +396,7 @@ guestRouter.get(
           loyaltyAppliedCzk: true,
           tipCzk: true,
           itemsJson: true,
-          session: {
-            select: {
-              id: true,
-              userId: true,
-            },
-          },
+          session: { select: { id: true, userId: true } },
           confirmation: {
             select: { amountCzk: true, billTotalCzk: true, loyaltyAppliedCzk: true, tipCzk: true, itemsJson: true, createdAt: true },
           },
@@ -727,17 +404,13 @@ guestRouter.get(
       }),
       session.userId
         ? prisma.loyaltyTransaction.findMany({
-            where: {
-              userId: session.userId,
-              venueId: session.table.venueId,
-            },
-            orderBy: { createdAt: "desc" },
+            where: { userId: session.userId, venueId: session.table.venueId },
+            select: { cashbackCzk: true, redeemedAmountCzk: true, availableAt: true, createdAt: true },
           })
         : Promise.resolve([]),
       prisma.staffCall.findFirst({
         where: {
           tableId: session.tableId,
-          table: { venueId: session.table.venueId },
           // Tapping "call the waiter" in the menu IS the request to order —
           // that is what staff pick up in their Orders tab.
           type: "WAITER",
@@ -745,208 +418,83 @@ guestRouter.get(
           ...feedScope,
         },
         orderBy: { createdAt: "desc" },
-        select: {
-          id: true,
-          type: true,
-          status: true,
-          message: true,
-          createdAt: true,
-          updatedAt: true,
-        },
+        select: { id: true, status: true, createdAt: true, updatedAt: true },
       }),
     ]);
 
+    // What is still owed of each order: free lines (a side punched to a dish,
+    // 0 Kč) and what confirmed bills paid are left out. A cancelled order
+    // stays in the list — the guest's phone tells them it was cancelled.
     const legacyCutoff = latestLegacyPaymentCutoff(payments);
     const paidQtyMap = paidQtyByOrderItemId(payments);
-
-    const remainingOrders = orders
-      .filter((order) => {
-        if (!legacyCutoff) return true;
-        return new Date(order.createdAt).getTime() > legacyCutoff;
-      })
-      .map((order) => ({
-        ...order,
-        items: order.items
-          .map((item) => {
-            // A free line (a side punched to a dish, 0 Kč) is never on the bill.
-            if (item.priceCzk <= 0) return null;
-            const remainingQty = Math.max(item.qty - (paidQtyMap.get(item.id) ?? 0), 0);
-            if (remainingQty <= 0) return null;
-
-            return {
-              ...item,
-              qty: remainingQty,
-            };
-          })
-          .filter(
-            (
-              item
-            ): item is typeof order.items[number] & {
-              qty: number;
-            } => Boolean(item)
-          ),
-      }))
-      .filter((order) => order.items.length > 0);
-
-    const toFeedOrder = (order: (typeof remainingOrders)[number]) => {
-      const totalCzk = order.items.reduce((sum, item) => sum + item.priceCzk * item.qty, 0);
-      const view = orderStatusView(order.status);
-
-      return {
-        id: order.id,
-        status: order.status,
-        comment: order.comment,
-        createdAt: order.createdAt,
-        updatedAt: order.updatedAt,
-        totalCzk,
-        step: view.step,
-        statusTitle: view.title,
-        statusDescription: view.description,
-        statusTone: view.tone,
-        items: order.items.map((item) => ({
-          id: item.id,
-          qty: item.qty,
-          comment: item.comment,
-          priceCzk: item.priceCzk,
-          totalCzk: item.priceCzk * item.qty,
-          menuItem: item.menuItem,
-        })),
-      };
-    };
-
-    const history = [...payments]
-      .filter((payment: any) => payment.status === "CONFIRMED")
-      .filter((payment: any) => {
-        if (session.userId) return payment.session?.userId === session.userId;
-        return payment.session?.id === session.id;
-      })
-      .sort((a: any, b: any) => {
-        const left = new Date(a.confirmedAt ?? a.createdAt).getTime();
-        const right = new Date(b.confirmedAt ?? b.createdAt).getTime();
-        return right - left;
-      })
-      .map((payment: any) => {
-        const closedAt = payment.confirmedAt ?? payment.confirmation?.createdAt ?? payment.createdAt;
-        const snapshotItems = parsePaymentItemsJson(payment.confirmation?.itemsJson ?? payment.itemsJson);
-        const itemMap = new Map<
-          string,
-          {
-            key: string;
-            name: string;
-            qty: number;
-            totalCzk: number;
-            comment?: string;
-          }
-        >();
-
-        for (const item of snapshotItems) {
-          const key = `${item.menuItemId}:${item.comment ?? ""}`;
-          const existing = itemMap.get(key);
-
-          if (existing) {
-            existing.qty += item.qty;
-            existing.totalCzk += item.totalCzk;
-            continue;
-          }
-
-          itemMap.set(key, {
-            key,
-            name: item.name,
-            qty: item.qty,
-            totalCzk: item.totalCzk,
-            comment: item.comment ?? undefined,
-          });
-        }
-
+    const feedOrders = orders
+      .filter((order) => !legacyCutoff || order.createdAt.getTime() > legacyCutoff)
+      .map((order) => {
+        const items = order.items.flatMap((item) => {
+          if (item.priceCzk <= 0) return [];
+          const qty = Math.max(item.qty - (paidQtyMap.get(item.id) ?? 0), 0);
+          if (qty <= 0) return [];
+          return [{
+            id: item.id,
+            qty,
+            comment: item.comment,
+            priceCzk: item.priceCzk,
+            totalCzk: item.priceCzk * qty,
+            menuItem: item.menuItem,
+          }];
+        });
         return {
-          id: payment.id,
-          method: payment.method,
-          methodLabel: paymentMethodLabel(payment.method),
-          amountCzk: payment.confirmation?.amountCzk ?? payment.billTotalCzk ?? 0,
-          tipCzk: payment.confirmation?.tipCzk ?? payment.tipCzk ?? 0,
-          closedAt,
-          orderCount: 1,
-          itemCount: Array.from(itemMap.values()).reduce((sum, item) => sum + item.qty, 0),
-          items: Array.from(itemMap.values()),
+          id: order.id,
+          status: order.status,
+          comment: order.comment,
+          createdAt: order.createdAt,
+          updatedAt: order.updatedAt,
+          totalCzk: items.reduce((sum, item) => sum + item.totalCzk, 0),
+          items,
         };
       })
-      .filter((entry) => entry.itemCount > 0 || entry.amountCzk > 0);
+      .filter((order) => order.items.length > 0);
 
-    const feedOrders = remainingOrders.map(toFeedOrder);
-
-    const feedCalls = calls.map((call) => {
-      const view = callStatusView(call.type, call.status, call.message);
-
-      return {
-        id: call.id,
-        type: call.type,
-        typeLabel: callTypeLabel(call.type),
-        status: call.status,
-        message: call.message,
-        createdAt: call.createdAt,
-        updatedAt: call.updatedAt,
-        statusTitle: view.title,
-        statusDescription: view.description,
-        statusTone: view.tone,
-      };
-    });
+    const isMine = (payment: (typeof payments)[number]) =>
+      session.userId ? payment.session.userId === session.userId : payment.session.id === session.id;
 
     const feedPayments = payments
-      .filter((payment: any) => {
-        const isMine = session.userId ? payment.session?.userId === session.userId : payment.session?.id === session.id;
-        if (payment.status === "PENDING") return true;
-        return isMine;
-      })
-      .map((payment: any) => {
-      const amountCzk = payment.confirmation?.amountCzk ?? null;
-      const view = paymentStatusView(payment.method, payment.status, amountCzk);
-      const isMine = session.userId ? payment.session?.userId === session.userId : payment.session?.id === session.id;
-
       // Shared-table privacy: everyone at the table can SEE that another guest
       // has an in-flight payment (so they don't double-pay), but the bill
       // contents and amounts of someone else's split stay private to them.
-      if (!isMine) {
-        return {
+      .filter((payment) => payment.status === "PENDING" || isMine(payment))
+      .map((payment) => {
+        const shared = {
           id: payment.id,
-          sessionId: payment.session?.id ?? null,
-          isMine,
           method: payment.method,
-          methodLabel: paymentMethodLabel(payment.method),
-          useLoyalty: false,
           status: payment.status,
           createdAt: payment.createdAt,
           confirmedAt: payment.confirmedAt,
-          billTotalCzk: null,
-          amountCzk: null,
-          loyaltyAppliedCzk: 0,
-          tipCzk: 0,
-          items: [],
-          statusTitle: view.title,
-          statusDescription: view.description,
-          statusTone: view.tone,
         };
-      }
-
-      return {
-        id: payment.id,
-        sessionId: payment.session?.id ?? null,
-        isMine,
-        method: payment.method,
-        methodLabel: paymentMethodLabel(payment.method),
-        useLoyalty: Boolean(payment.useLoyalty),
-        status: payment.status,
-        createdAt: payment.createdAt,
-        confirmedAt: payment.confirmedAt,
-        billTotalCzk: payment.confirmation?.billTotalCzk ?? payment.billTotalCzk ?? null,
-        amountCzk,
-        loyaltyAppliedCzk: payment.confirmation?.loyaltyAppliedCzk ?? payment.loyaltyAppliedCzk ?? 0,
-        tipCzk: payment.confirmation?.tipCzk ?? payment.tipCzk ?? 0,
-        items: parsePaymentItemsJson(payment.confirmation?.itemsJson ?? payment.itemsJson),
-        statusTitle: view.title,
-        statusDescription: view.description,
-        statusTone: view.tone,
-      };
-    });
+        if (!isMine(payment)) {
+          return {
+            ...shared,
+            isMine: false,
+            useLoyalty: false,
+            billTotalCzk: null,
+            amountCzk: null,
+            loyaltyAppliedCzk: 0,
+            tipCzk: 0,
+            items: [],
+          };
+        }
+        const confirmation = payment.confirmation;
+        return {
+          ...shared,
+          isMine: true,
+          useLoyalty: payment.useLoyalty,
+          billTotalCzk: confirmation?.billTotalCzk ?? payment.billTotalCzk,
+          amountCzk: confirmation?.amountCzk ?? null,
+          loyaltyAppliedCzk: confirmation?.loyaltyAppliedCzk ?? payment.loyaltyAppliedCzk,
+          tipCzk: confirmation?.tipCzk ?? payment.tipCzk,
+          items: parsePaymentItemsJson(confirmation?.itemsJson ?? payment.itemsJson),
+        };
+      });
 
     const orderedTotalCzk = feedOrders
       .filter((order) => order.status !== "CANCELLED")
@@ -957,37 +505,20 @@ guestRouter.get(
     // Only a bill paid during THIS visit: an earlier party's payment at the
     // table (same shift) made a new guest's phone say «paid» when they left.
     const anyConfirmedPayment = payments.some(
-      (p) => p.status === "CONFIRMED" && paymentConfirmedAt(p).getTime() >= new Date(session.startedAt).getTime()
+      (p) => p.status === "CONFIRMED" && paymentConfirmedAt(p).getTime() >= session.startedAt.getTime()
     );
     const anyPendingPayment = payments.some((p) => p.status === "PENDING");
     const billFullyPaid = anyConfirmedPayment && !anyPendingPayment && orderedTotalCzk === 0;
 
-    // `history` already contains settled bills, so the current open tab should only
-    // reflect the active orders left after settlement.
-    const confirmedPaidCzk = 0;
-    const redeemedLoyaltyCzk = 0;
     const loyalty = summarizeLoyalty(loyaltyTransactions);
-
-    const orderRequestView = orderRequest ? orderRequestStatusView(orderRequest.status) : null;
 
     res.json({
       ok: true,
       currentSessionId: session.id,
-      table: {
-        id: session.table.id,
-        code: publicTableCode(session.table.code),
-        label: session.table.label,
-      },
-      venue: {
-        id: session.table.venueId ?? null,
-        slug: publicVenueSlug(session.table.venue?.slug ?? null),
-        name: venueNameBySlug(session.table.venue?.slug ?? null),
-        shortName: venueShortNameBySlug(session.table.venue?.slug ?? null),
-      },
       totals: {
         orderedTotalCzk,
-        confirmedPaidCzk,
-        dueCzk: Math.max(orderedTotalCzk - confirmedPaidCzk - redeemedLoyaltyCzk, 0),
+        // Settled bills are already off the orders above: what is left is due.
+        dueCzk: orderedTotalCzk,
       },
       loyalty: {
         availableCzk: loyalty.availableCzk,
@@ -998,21 +529,9 @@ guestRouter.get(
       closure: {
         billFullyPaid,
       },
-      orderRequest:
-        orderRequest && orderRequestView
-          ? {
-              id: orderRequest.id,
-              status: orderRequest.status,
-              createdAt: orderRequest.createdAt,
-              updatedAt: orderRequest.updatedAt,
-              statusTitle: orderRequestView.title,
-              statusDescription: orderRequestView.description,
-              statusTone: orderRequestView.tone,
-            }
-          : null,
+      orderRequest,
       orders: feedOrders,
-      history,
-      calls: feedCalls,
+      calls,
       payments: feedPayments,
     });
   })

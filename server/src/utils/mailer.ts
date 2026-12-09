@@ -40,17 +40,20 @@ export function missingEmailSettings(): string[] {
   return required.filter(([, value]) => !value).map(([name]) => name);
 }
 
+/**
+ * Refuses when SMTP is not set up. The missing variable names go to the server
+ * log only: a guest has no use for them.
+ */
+export function assertEmailConfigured() {
+  if (isEmailConfigured()) return;
+  console.error(`Email delivery is not configured (missing: ${missingEmailSettings().join(", ")})`);
+  throw new HttpError(503, "EMAIL_NOT_CONFIGURED", "Email delivery is not available right now");
+}
+
 let transport: Transport | null = null;
 
 function getTransport(): Transport {
-  if (!isEmailConfigured()) {
-    throw new HttpError(
-      503,
-      "EMAIL_NOT_CONFIGURED",
-      `Email delivery is not configured on the server (missing: ${missingEmailSettings().join(", ")})`
-    );
-  }
-
+  assertEmailConfigured();
   if (transport) return transport;
 
   transport = nodemailer.createTransport({
@@ -85,6 +88,11 @@ function escapeHtml(value: string) {
 
 export async function sendGuestOtpEmail(params: {
   to: string;
+  /**
+   * The account's stored name (password reset only). Never text from the
+   * request: anyone can ask for a code to any address, and that would let
+   * them put their own words into our mail.
+   */
   guestName?: string | null;
   code: string;
   purpose?: "verification" | "password-reset";
@@ -135,16 +143,15 @@ export async function sendGuestOtpEmail(params: {
       `,
     });
   } catch (error) {
-    // A misconfiguration is already an HttpError with a useful message; keep it.
+    // A misconfiguration is already the right HttpError (and logged); keep it.
     if (error instanceof HttpError) throw error;
 
-    // Everything else (bad credentials, refused relay, timeout) is logged in
-    // full for the operator and surfaced to the guest as something they can act
-    // on, instead of a bare 500.
+    // Everything else (bad credentials, refused relay, timeout) is logged for
+    // the operator (not the guest's address) and surfaced to the guest as
+    // something they can act on, instead of a bare 500.
     console.error("SMTP send failed", {
       host: env.SMTP_HOST,
       port: env.SMTP_PORT,
-      to: params.to,
       error: error instanceof Error ? error.message : error,
     });
 

@@ -4,7 +4,7 @@ import type { CallType } from "@prisma/client";
  * The three hookah calls a guest can make. The guest app sends the code as the
  * call message ("HOOKAH:COALS"); staff screens and pushes show it in Russian.
  */
-export const HOOKAH_REASON_LABEL: Record<string, string> = {
+const HOOKAH_REASON_LABEL: Record<string, string> = {
   "HOOKAH:COALS": "Поменять угли",
   "HOOKAH:HARSH": "Кальян горит",
   "HOOKAH:NEW": "Новый кальян",

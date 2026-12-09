@@ -15,8 +15,8 @@ const EnvSchema = z.object({
 	JWT_GUEST_SESSION_SECRET: z.string().min(20),
 	JWT_USER_SECRET: z.string().min(20),
 	JWT_STAFF_SECRET: z.string().min(20),
-	// After the bill is fully paid the guest is prompted to stay or leave; if
-	// they make no choice the session auto-ends this many minutes later.
+	// A guest who paid their whole bill during the visit is taken off the
+	// table this many minutes after their last order, call or payment.
 	GUEST_SESSION_AUTO_END_AFTER_PAYMENT_MINUTES: z.coerce
 		.number()
 		.int()
@@ -46,7 +46,7 @@ const EnvSchema = z.object({
 	SMTP_FROM_EMAIL: z.string().optional(),
 	SMTP_FROM_NAME: z.string().optional(),
 
-	// A station ticket nobody has accepted re-alerts the station (and the
+	// A kitchen ticket nobody has accepted re-alerts the kitchen (and the
 	// manager) every this many minutes until someone taps «Принять».
 	TICKET_REMINDER_MINUTES: z.coerce.number().positive().default(2),
 
@@ -59,7 +59,7 @@ const EnvSchema = z.object({
 	GOOGLE_JWKS_URL: z.string().url().default("https://www.googleapis.com/oauth2/v3/certs"),
 	APPLE_JWKS_URL: z.string().url().default("https://appleid.apple.com/auth/keys"),
 
-	//Web Push
+	// Web push (staff and guest notifications).
 	VAPID_SUBJECT: z.string().optional(),
 	VAPID_PUBLIC_KEY: z.string().optional(),
 	VAPID_PRIVATE_KEY: z.string().optional(),

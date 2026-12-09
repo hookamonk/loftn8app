@@ -1,8 +1,8 @@
 import { prisma } from "../../db/prisma";
-import type { MenuSection, StaffRole } from "@prisma/client";
+import type { MenuSection, Prisma, StaffRole } from "@prisma/client";
 import { publicVenueSlug } from "../../config/venues";
 import { emitStaffEvent } from "./staffEvents";
-import { isStationRole } from "./roles";
+import { isStationRole, rolesForCallType } from "./roles";
 import { isWebPushConfigured, sendWebPush, type WebPushSubscriptionRow } from "../push/webPushSender";
 import { toPublicTable } from "./tableView";
 import { staffCallMessage } from "../calls/hookahReasons";
@@ -43,18 +43,21 @@ function trimMessage(message?: string | null, max = 120) {
   return `${normalized.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
 }
 
+/** A call's message as the staff alert shows it (Russian hookah reasons, one short line). */
 function normalizeCallMessage(type: "WAITER" | "HOOKAH" | "BILL" | "HELP", message?: string | null) {
-  const trimmed = trimMessage(staffCallMessage(type, message), 110);
-  if (!trimmed) return null;
-
-  if (type === "BILL" && trimmed.startsWith("PAYMENT_METHOD:")) {
-    const method = trimmed.slice("PAYMENT_METHOD:".length).trim().toUpperCase();
-    if (method === "CARD") return "Карта";
-    if (method === "CASH") return "Наличные";
-  }
-
-  return trimmed;
+  return trimMessage(staffCallMessage(type, message), 110);
 }
+
+// Who is alerted by a guest's bill (or a change of how they pay).
+const PAYMENT_ALERT_ROLES: StaffRole[] = ["WAITER", "MANAGER"];
+
+// What an alert says about the table: «Стол 5» and the venue.
+const alertTableSelect = {
+  venueId: true,
+  code: true,
+  label: true,
+  venue: { select: { slug: true } },
+} satisfies Prisma.TableSelect;
 
 // Staff payloads are explicitly tagged so the shared service worker (which
 // also serves guests) keeps rendering them exactly as before.
@@ -133,7 +136,7 @@ export async function notifyCallCreated(callId: string) {
       id: true,
       type: true,
       message: true,
-      table: { select: { venueId: true, code: true, label: true, venue: { select: { slug: true } } } },
+      table: { select: alertTableSelect },
     },
   });
   if (!call) {
@@ -145,26 +148,20 @@ export async function notifyCallCreated(callId: string) {
   // «Стол 5», as on the staff screens — not the internal code «T5».
   const tableCode = toPublicTable(call.table).code;
   const venueSlug = publicVenueSlug(call.table.venue.slug);
-  // "Call the waiter" from the guest menu IS the request to order.
-  const isOrderRequest = call.type === "WAITER";
 
   const messagePreview = normalizeCallMessage(call.type, call.message);
-  const isMessageOnly = call.type === "HELP" && !!messagePreview;
+  // The SSE alert and the push use the SAME kind, so the in-app alert plays
+  // the right tone (a guest message sounds different from a service call).
+  const alertKind = callAlertKind(call.type, call.message);
+  const isOrderRequest = alertKind === "ORDER_CREATED";
+  const isMessageOnly = alertKind === "GUEST_MESSAGE";
 
-  // Hookah calls go to the hookah masters and to the tablet that takes the
-  // hookahs (the bar; a hookah-zone tablet if there ever is one); everything
-  // else (order requests, the bill, guest messages) is the waiters'. The
-  // manager hears all of it.
-  const isHookahCall = call.type === "HOOKAH" && !isOrderRequest;
-  const roles: StaffRole[] = isHookahCall
-    ? ["MANAGER", "HOOKAH", "BAR", "HOOKAH_ZONE"]
-    : ["MANAGER", "WAITER"];
-  const station: MenuSection | undefined = isHookahCall ? "HOOKAH" : undefined;
+  const roles = rolesForCallType(call.type);
+  // The bar tablet sounds a hookah call as a hookah.
+  const station: MenuSection | undefined = call.type === "HOOKAH" ? "HOOKAH" : undefined;
 
-  // Emit SSE with the SAME kind the push uses, so the in-app alert plays the
-  // right tone (a guest message sounds different from a service call).
   emitStaffEvent(venueId, {
-    kind: isOrderRequest ? "ORDER_CREATED" : isMessageOnly ? "GUEST_MESSAGE" : "CALL_CREATED",
+    kind: alertKind,
     tableCode,
     tag: `call_new:${call.id}`,
     station,
@@ -197,7 +194,7 @@ export async function notifyCallCreated(callId: string) {
     url: isOrderRequest ? "/staff/orders" : "/staff/calls",
     tag: `call_new:${call.id}`,
     ts: Date.now(),
-    kind: isOrderRequest ? "ORDER_CREATED" : isMessageOnly ? "GUEST_MESSAGE" : "CALL_CREATED",
+    kind: alertKind,
     message: messagePreview ?? undefined,
     tableCode,
     station,
@@ -222,7 +219,7 @@ export async function notifyPaymentRequested(paymentRequestId: string, opts?: { 
       status: true,
       method: true,
       tableId: true,
-      table: { select: { venueId: true, code: true, label: true, venue: { select: { slug: true } } } },
+      table: { select: alertTableSelect },
     },
   });
   if (!pr) {
@@ -237,12 +234,12 @@ export async function notifyPaymentRequested(paymentRequestId: string, opts?: { 
     kind: "PAYMENT_REQUESTED",
     tableCode,
     tag: `payment_pending:${pr.id}`,
-    roles: ["WAITER", "MANAGER"],
+    roles: PAYMENT_ALERT_ROLES,
     exceptDevice: opts?.exceptDevice,
   });
   emitStaffEvent(pr.table.venueId, { kind: "DATA_CHANGED" });
 
-  await pushToVenueRoles(pr.table.venueId, ["WAITER", "MANAGER"], {
+  await pushToVenueRoles(pr.table.venueId, PAYMENT_ALERT_ROLES, {
     title: "Запрос оплаты",
     body: `${pr.method === "CARD" ? "Карта" : "Наличные"} • Стол ${tableCode}`,
     url: `/staff/tables/${pr.tableId}`,
@@ -266,7 +263,7 @@ export async function notifyPaymentMethodChanged(paymentRequestId: string) {
       status: true,
       method: true,
       tableId: true,
-      table: { select: { venueId: true, code: true, label: true, venue: { select: { slug: true } } } },
+      table: { select: alertTableSelect },
     },
   });
   if (!pr || pr.status !== "PENDING") return;
@@ -278,11 +275,11 @@ export async function notifyPaymentMethodChanged(paymentRequestId: string) {
     kind: "PAYMENT_REQUESTED",
     tableCode,
     tag: `payment_method:${pr.id}`,
-    roles: ["WAITER", "MANAGER"],
+    roles: PAYMENT_ALERT_ROLES,
   });
   emitStaffEvent(pr.table.venueId, { kind: "DATA_CHANGED" });
 
-  await pushToVenueRoles(pr.table.venueId, ["WAITER", "MANAGER"], {
+  await pushToVenueRoles(pr.table.venueId, PAYMENT_ALERT_ROLES, {
     title: "Способ оплаты изменён",
     body: `Стол ${tableCode} • теперь ${pr.method === "CARD" ? "Карта" : "Наличные"}`,
     url: `/staff/tables/${pr.tableId}`,

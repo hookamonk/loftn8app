@@ -3,8 +3,9 @@ import { HttpError } from "../utils/httpError";
 
 /**
  * Minimal in-memory fixed-window rate limiter (no external dependency).
- * Suitable for a single-instance deployment. Keyed by client IP +
- * a per-route prefix. Protects auth/OTP endpoints from brute-force and spam.
+ * Suitable for a single-instance deployment. Keyed by a per-route prefix +
+ * the client IP (or what `key` returns). Protects auth/OTP endpoints from
+ * brute-force and spam.
  */
 
 type Bucket = { count: number; resetAt: number };
@@ -45,7 +46,7 @@ export function rateLimit(opts: {
 }): RequestHandler {
   ensureSweep();
 
-  return (req, _res, next) => {
+  return (req, res, next) => {
     // Capped: a key taken from the body (e-mail / username) could otherwise be
     // a megabyte string kept in memory for the whole window.
     const identity = (opts.key
@@ -67,7 +68,7 @@ export function rateLimit(opts: {
     bucket.count += 1;
     if (bucket.count > opts.max) {
       const retryAfter = Math.ceil((bucket.resetAt - now) / 1000);
-      _res.setHeader("Retry-After", String(retryAfter));
+      res.setHeader("Retry-After", String(retryAfter));
       return next(
         new HttpError(429, "RATE_LIMITED", opts.message ?? "Too many requests, please try again later")
       );

@@ -1,11 +1,11 @@
 import "dotenv/config";
 import { type MenuSection, PrismaClient } from "@prisma/client";
-import bcrypt from "bcryptjs";
-import { defaultMenuCategoryDefinitions } from "../src/config/menuStructure";
+import { defaultMenuCategoryDefinitions } from "./menuStructure";
 import { branchTables } from "../src/config/tables";
 import {
 	ADMIN_PASSWORD_MIN_LENGTH,
 	adminPasswordFromEnv,
+	upsertAdminAccount,
 	upsertVenueStaffAccounts,
 } from "./staffAccounts";
 
@@ -102,8 +102,9 @@ async function seedVenueStaff(
 		// `<username>_1234` only on a developer's machine, never anywhere else.
 		allowDefaultPasswords: process.env.NODE_ENV === "development",
 	});
-	for (const r of results.filter((row) => row.status === "skipped")) {
-		console.warn(`⚠️  ${venueSlug} ${r.label}: ${r.note}`);
+	for (const r of results) {
+		if (r.status === "skipped") console.warn(`⚠️  ${venueSlug} ${r.label}: ${r.note}`);
+		if (r.warning) console.warn(`⚠️  ${venueSlug} ${r.label}: ${r.warning}`);
 	}
 }
 
@@ -172,18 +173,7 @@ async function seedAdmin(password: string | null) {
 		return;
 	}
 
-	const passwordHash = await bcrypt.hash(password, 10);
-	await prisma.staffUser.upsert({
-		where: { username },
-		update: { role: "ADMIN" as any, venueId: venue.id, passwordHash, isActive: true },
-		create: {
-			role: "ADMIN" as any,
-			venueId: venue.id,
-			username,
-			passwordHash,
-			isActive: true,
-		},
-	});
+	await upsertAdminAccount(prisma, { username, password, venueId: venue.id });
 	console.log(`✅ Admin account ready: ${username}`);
 }
 

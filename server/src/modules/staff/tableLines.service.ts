@@ -1,12 +1,18 @@
-import type { Prisma, StaffRole } from "@prisma/client";
+import type { StaffRole } from "@prisma/client";
 import { prisma } from "../../db/prisma";
 import { HttpError } from "../../utils/httpError";
-import { paidQtyByOrderItemId, parsePaymentItemsJson } from "../payments/paymentAllocation";
 import { emitGuestEvent } from "../guest/guestEvents";
 import { canCancelItems } from "./roles";
 import { emitStaffEvent } from "./staffEvents";
 import { upsertOpenTableOrder } from "./openOrder";
-import { announceOrderStatus, cancelOrderLine, refreshOrderStatus, settleReadinessTicket } from "./tickets.service";
+import { lockOpenShift } from "./shiftCache";
+import {
+  announceOrderStatus,
+  billedAtTable,
+  cancelOrderLines,
+  refreshOrderStatus,
+  settleReadinessTicket,
+} from "./tickets.service";
 import { toPublicTable } from "./tableView";
 
 /**
@@ -18,21 +24,6 @@ import { toPublicTable } from "./tableView";
 export type TableLine = { orderItemId: string; qty: number };
 
 type Ctx = { venueId: number; shiftId: string; staffId: string; role: StaffRole };
-
-/** What is already paid at the table (this shift), and what is on a bill waiting for payment. */
-async function billedAtTable(db: Prisma.TransactionClient, ctx: Ctx, tableId: number) {
-  const payments = await db.paymentRequest.findMany({
-    where: { tableId, status: { in: ["CONFIRMED", "PENDING"] }, session: { shiftId: ctx.shiftId } },
-    select: { status: true, itemsJson: true, confirmation: { select: { itemsJson: true } } },
-  });
-  const paid = paidQtyByOrderItemId(payments);
-  const onPendingBill = new Set(
-    payments
-      .filter((payment) => payment.status === "PENDING")
-      .flatMap((payment) => parsePaymentItemsJson(payment.itemsJson).map((line) => line.orderItemId))
-  );
-  return { paid, onPendingBill };
-}
 
 async function loadLines(ctx: Ctx, tableId: number, lines: TableLine[], verb: string) {
   if (!canCancelItems(ctx.role)) {
@@ -49,22 +40,16 @@ async function loadLines(ctx: Ctx, tableId: number, lines: TableLine[], verb: st
       id: true,
       orderId: true,
       qty: true,
-      comment: true,
-      priceCzk: true,
-      menuItemId: true,
-      ticketId: true,
-      readyAt: true,
-      servedAt: true,
       parentItemId: true,
       menuItem: { select: { name: true } },
       order: {
-        select: { id: true, tableId: true, status: true, table: { select: { venueId: true } }, session: { select: { shiftId: true } } },
+        select: { tableId: true, status: true, table: { select: { venueId: true } }, session: { select: { shiftId: true } } },
       },
     },
   });
   const byId = new Map(items.map((item) => [item.id, item]));
 
-  const { paid, onPendingBill } = await billedAtTable(prisma, ctx, tableId);
+  const { paid, onPendingBill } = await billedAtTable(prisma, tableId, ctx.shiftId);
 
   return lines.map((line) => {
     const item = byId.get(line.orderItemId);
@@ -92,7 +77,10 @@ async function loadLines(ctx: Ctx, tableId: number, lines: TableLine[], verb: st
   });
 }
 
-/** «Удалить»: every chosen line goes through the regular cancellation (report, station alert). */
+/**
+ * «Удалить»: the chosen lines go through the regular cancellation (report,
+ * station alert) — all of them in one go, or none if one can't be taken off.
+ */
 export async function cancelTableLines(
   ctx: Ctx & { deviceId?: string | null },
   tableId: number,
@@ -100,20 +88,13 @@ export async function cancelTableLines(
   reason?: string | null
 ) {
   const checked = await loadLines(ctx, tableId, lines, "Удалять");
-  for (const { item, qty } of checked) {
-    await cancelOrderLine({
-      venueId: ctx.venueId,
-      shiftId: ctx.shiftId,
-      staffId: ctx.staffId,
-      role: ctx.role,
-      orderId: item.orderId,
-      orderItemId: item.id,
-      qty,
-      reason,
-      deviceId: ctx.deviceId,
-    });
-  }
-  return { cancelled: checked.reduce((sum, line) => sum + line.qty, 0) };
+  const { cut } = await cancelOrderLines(
+    ctx,
+    tableId,
+    checked.map(({ item, qty }) => ({ orderId: item.orderId, orderItemId: item.id, qty })),
+    reason
+  );
+  return { cancelled: cut.reduce((sum, line) => sum + line.qty, 0) };
 }
 
 /**
@@ -139,9 +120,12 @@ export async function moveTableLines(ctx: Ctx, fromTableId: number, toTableId: n
     for (const tableId of [fromTableId, toTableId].sort((a, b) => a - b)) {
       await tx.$queryRaw`SELECT id FROM "Table" WHERE id = ${tableId} FOR NO KEY UPDATE`;
     }
+    // Nor into a shift being closed: a visit opened on the target table would
+    // stay open in it forever.
+    await lockOpenShift(tx, ctx.shiftId, "Смена закрыта");
     // The authoritative check (loadLines' one ran before the lock): a line
     // paid or put on a bill since then stays where it is.
-    const billed = await billedAtTable(tx, ctx, fromTableId);
+    const billed = await billedAtTable(tx, fromTableId, ctx.shiftId);
     for (const { item } of loaded) {
       if ((billed.paid.get(item.id) ?? 0) > 0) {
         throw new HttpError(409, "ITEM_ALREADY_PAID", `Уже оплачено: ${item.menuItem.name}`);
@@ -230,6 +214,9 @@ export async function moveTableLines(ctx: Ctx, fromTableId: number, toTableId: n
         await tx.stationTicket.update({ where: { id: ticketId }, data: { tableId: toTableId, orderId: order.id } });
         newTicketFor.set(ticketId, ticketId);
       } else {
+        // Locked: nothing changes it while it is copied, so the copy takes
+        // the status the ticket really has (a «Готово» tapped now waits).
+        await tx.$queryRaw`SELECT id FROM "StationTicket" WHERE id = ${ticketId} FOR UPDATE`;
         const source = await tx.stationTicket.findUniqueOrThrow({ where: { id: ticketId } });
         const copy = await tx.stationTicket.create({
           data: {

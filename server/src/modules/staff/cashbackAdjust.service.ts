@@ -1,6 +1,7 @@
-import { prisma } from "../../db/prisma";
+import type { Prisma } from "@prisma/client";
+import { isUniqueViolation, prisma } from "../../db/prisma";
 import { HttpError } from "../../utils/httpError";
-import { effectiveAvailableAt, nextPragueMidnight, summarizeLoyalty } from "../../utils/loyalty";
+import { lockCashback, nextPragueMidnight, spendCashback, summarizeLoyalty } from "../../utils/loyalty";
 
 /**
  * Admin only: credit a guest a cashback bonus by hand, or write some off.
@@ -56,6 +57,29 @@ export async function guestCashback(userId: string, venueId: number) {
   };
 }
 
+/**
+ * An operation already applied under this id (the screen sent it again after
+ * a lost answer): true — nothing more to do. The same id for another guest or
+ * venue is refused.
+ */
+async function alreadyApplied(
+  clientOpId: string | undefined,
+  userId: string,
+  venueId: number,
+  db: Prisma.TransactionClient = prisma
+) {
+  if (!clientOpId) return false;
+  const done = await db.loyaltyAdjustment.findUnique({
+    where: { clientOpId },
+    select: { userId: true, venueId: true },
+  });
+  if (!done) return false;
+  if (done.userId !== userId || done.venueId !== venueId) {
+    throw new HttpError(409, "OPERATION_ID_USED", "Операция уже записана для другого гостя — обновите страницу");
+  }
+  return true;
+}
+
 export async function adjustGuestCashback(params: {
   userId: string;
   venueId: number;
@@ -63,73 +87,60 @@ export async function adjustGuestCashback(params: {
   action: "credit" | "debit";
   amountCzk: number;
   reason?: string | null;
+  /** The screen's id for this one operation: a repeat is applied once. */
+  clientOpId?: string;
 }) {
-  const { userId, venueId, staffId, action, amountCzk } = params;
+  const { userId, venueId, staffId, action, amountCzk, clientOpId } = params;
   if (!Number.isInteger(amountCzk) || amountCzk < 1 || amountCzk > CASHBACK_ADJUST_MAX_CZK) {
     throw new HttpError(400, "AMOUNT_INVALID", `Сумма — от 1 до ${CASHBACK_ADJUST_MAX_CZK} Kč`);
   }
   await guestOrThrow(userId);
+  if (await alreadyApplied(clientOpId, userId, venueId)) return guestCashback(userId, venueId);
+
   const reason = params.reason?.trim() || null;
   const now = new Date();
 
-  await prisma.$transaction(async (tx) => {
-    if (action === "credit") {
-      const txn = await tx.loyaltyTransaction.create({
-        data: {
-          venueId,
-          userId,
-          staffId,
-          paymentConfirmationId: null,
-          baseAmountCzk: 0,
-          cashbackCzk: amountCzk,
-          // Usable from the next day, like cashback earned on a bill.
-          availableAt: nextPragueMidnight(now),
-        },
-        select: { id: true },
-      });
+  try {
+    await prisma.$transaction(async (tx) => {
+      if (action === "credit") {
+        const txn = await tx.loyaltyTransaction.create({
+          data: {
+            venueId,
+            userId,
+            staffId,
+            paymentConfirmationId: null,
+            baseAmountCzk: 0,
+            cashbackCzk: amountCzk,
+            // Usable from the next day, like cashback earned on a bill.
+            availableAt: nextPragueMidnight(now),
+          },
+          select: { id: true },
+        });
+        await tx.loyaltyAdjustment.create({
+          data: { venueId, userId, staffId, amountCzk, reason, clientOpId, loyaltyTxnId: txn.id },
+        });
+        return;
+      }
+
+      const rows = await lockCashback(tx, userId, venueId);
+      // The same operation sent again while the first was still running: it
+      // waited for the rows above and now sees that one done — not a balance
+      // too low for a second write-off.
+      if (await alreadyApplied(clientOpId, userId, venueId, tx)) return;
+      const total = rows.reduce((sum, row) => sum + Math.max(row.cashbackCzk - row.redeemedAmountCzk, 0), 0);
+      if (amountCzk > total) {
+        throw new HttpError(409, "CASHBACK_TOO_LOW", `У гостя на балансе только ${total} Kč`);
+      }
+      await spendCashback(tx, rows, amountCzk, { now, includeLater: true });
       await tx.loyaltyAdjustment.create({
-        data: { venueId, userId, staffId, amountCzk, reason, loyaltyTxnId: txn.id },
+        data: { venueId, userId, staffId, amountCzk: -amountCzk, reason, clientOpId },
       });
-      return;
-    }
-
-    // The same lock a payment takes before spending cashback: the two never
-    // spend the same crowns at once.
-    await tx.$queryRaw`SELECT id FROM "LoyaltyTransaction" WHERE "userId" = ${userId} AND "venueId" = ${venueId} FOR UPDATE`;
-    const txns = await tx.loyaltyTransaction.findMany({
-      where: { userId, venueId },
-      select: { id: true, cashbackCzk: true, redeemedAmountCzk: true, availableAt: true, createdAt: true },
     });
-    const left = txns
-      .map((txn) => ({
-        id: txn.id,
-        redeemed: txn.redeemedAmountCzk,
-        remaining: Math.max(txn.cashbackCzk - txn.redeemedAmountCzk, 0),
-        at: effectiveAvailableAt(txn).getTime(),
-      }))
-      .filter((txn) => txn.remaining > 0)
-      // What the guest can spend now first (oldest first), then what comes later.
-      .sort((a, b) => Number(a.at > now.getTime()) - Number(b.at > now.getTime()) || a.at - b.at);
-
-    const total = left.reduce((sum, txn) => sum + txn.remaining, 0);
-    if (amountCzk > total) {
-      throw new HttpError(409, "CASHBACK_TOO_LOW", `У гостя на балансе только ${total} Kč`);
-    }
-
-    let toTake = amountCzk;
-    for (const txn of left) {
-      if (toTake <= 0) break;
-      const take = Math.min(txn.remaining, toTake);
-      await tx.loyaltyTransaction.update({
-        where: { id: txn.id },
-        data: { redeemedAmountCzk: txn.redeemed + take, redeemedAt: now },
-      });
-      toTake -= take;
-    }
-    await tx.loyaltyAdjustment.create({
-      data: { venueId, userId, staffId, amountCzk: -amountCzk, reason },
-    });
-  });
+  } catch (error) {
+    // The same operation sent twice at once: the other request applied it
+    // (the unique clientOpId rolled this one back whole).
+    if (!(clientOpId && isUniqueViolation(error) && (await alreadyApplied(clientOpId, userId, venueId)))) throw error;
+  }
 
   return guestCashback(userId, venueId);
 }

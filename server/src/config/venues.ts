@@ -1,4 +1,4 @@
-export const VENUE_DEFS = [
+const VENUE_DEFS = [
 	{
 		slug: "zizkov",
 		name: "LOFT№8 Žižkov",
@@ -22,9 +22,10 @@ export const VENUE_DEFS = [
 	},
 ] as const;
 
-export type AppVenueSlug = (typeof VENUE_DEFS)[number]["slug"];
+type AppVenueSlug = (typeof VENUE_DEFS)[number]["slug"];
 
-export const DEFAULT_VENUE_SLUG: AppVenueSlug = "zizkov";
+// Display fallback for a slug read from the database; requests never default to it.
+const DEFAULT_VENUE_SLUG: AppVenueSlug = "zizkov";
 
 export function resolveVenueSlug(raw?: string | null): AppVenueSlug | null {
 	const value = String(raw ?? "")

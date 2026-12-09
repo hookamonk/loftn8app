@@ -1,14 +1,17 @@
 import { Router } from "express";
-import type { PaymentMethod } from "@prisma/client";
+import type { PaymentMethod, User } from "@prisma/client";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
-import { prisma } from "../../db/prisma";
+import { isUniqueViolation, prisma } from "../../db/prisma";
 import { userAuth } from "../../middleware/auth/userAuth";
+import { issueUserCookie } from "../../middleware/auth/userCookie";
+import { rateLimit } from "../../middleware/rateLimit";
 import { validate } from "../../middleware/validate";
+import { normalizeEmail, passwordMatches, publicUserSelect, serializeUser, type PublicUser } from "../auth/accountUser";
 import { parsePaymentItemsJson } from "../payments/paymentAllocation";
 import { asyncHandler } from "../../utils/asyncHandler";
 import { HttpError } from "../../utils/httpError";
-import { CASHBACK_PERCENT, effectiveAvailableAt, summarizeLoyalty } from "../../utils/loyalty";
+import { CASHBACK_PERCENT, effectiveAvailableAt } from "../../utils/loyalty";
 
 export const accountRouter = Router();
 
@@ -23,8 +26,22 @@ const UpdateProfileSchema = z.object({
 });
 
 const ChangePasswordSchema = z.object({
-  currentPassword: z.string().min(6).optional(),
-  newPassword: z.string().min(6),
+  currentPassword: z.string().min(6).max(200).optional(),
+  newPassword: z.string().min(6).max(200),
+});
+
+// The receipts sheet lists the latest ones; older bills stay in the database.
+const RECEIPTS_LIMIT = 50;
+
+// Each try costs up to four bcrypt compares: counted per account (never per
+// address — the whole venue shares one), so the current password can't be
+// guessed and the server can't be kept busy with them.
+const passwordChangeByAccount = rateLimit({
+  windowMs: 15 * 60_000,
+  max: 10,
+  keyPrefix: "pw-change-user",
+  key: (req) => req.user?.id ?? "",
+  message: "Too many attempts. Please wait a few minutes.",
 });
 
 function normalizePhone(phone: string) {
@@ -39,33 +56,16 @@ function normalizePhone(phone: string) {
   return compact;
 }
 
-function normalizeEmail(raw?: string | null) {
-  const value = String(raw ?? "").trim().toLowerCase();
-  return value.length ? value : null;
-}
-
 function paymentMethodLabel(method: PaymentMethod) {
   return method === "CARD" ? "Card" : "Cash";
 }
 
-function serializeUser(user: {
-  id: string;
-  name: string;
-  phone: string | null;
-  email: string | null;
-  cardNumber: string;
-  role: string;
-  privacyAcceptedAt: Date | null;
-  createdAt: Date;
-}) {
+/** The profile screen's account: no missing values (empty strings), plus when it was created. */
+function serializeAccountUser(user: PublicUser & Pick<User, "createdAt">) {
   return {
-    id: user.id,
-    name: user.name,
+    ...serializeUser(user),
     phone: user.phone ?? "",
     email: user.email ?? "",
-    cardNumber: user.cardNumber,
-    role: user.role,
-    privacyAcceptedAt: user.privacyAcceptedAt,
     createdAt: user.createdAt,
   };
 }
@@ -76,6 +76,7 @@ function groupReceiptItems(items: ReturnType<typeof parsePaymentItemsJson>) {
     {
       key: string;
       name: string;
+      nameCs: string | null;
       qty: number;
       totalCzk: number;
       comment?: string;
@@ -95,6 +96,8 @@ function groupReceiptItems(items: ReturnType<typeof parsePaymentItemsJson>) {
     itemMap.set(key, {
       key,
       name: item.name,
+      // Bills snapshotted before Czech names existed have none: the app shows `name`.
+      nameCs: item.nameCs ?? null,
       qty: item.qty,
       totalCzk: item.totalCzk,
       comment: item.comment ?? undefined,
@@ -108,25 +111,13 @@ accountRouter.get(
   "/overview",
   userAuth,
   asyncHandler(async (req, res) => {
-    const authUser = req.user!;
+    const user = req.user!;
 
-    const [user, confirmations, loyaltyTransactions] = await Promise.all([
-      prisma.user.findUnique({
-        where: { id: authUser.id },
-        select: {
-          id: true,
-          name: true,
-          phone: true,
-          email: true,
-          cardNumber: true,
-          role: true,
-          privacyAcceptedAt: true,
-          createdAt: true,
-        },
-      }),
+    const [confirmations, loyaltyTransactions] = await Promise.all([
       prisma.paymentConfirmation.findMany({
-        where: { userId: authUser.id },
+        where: { userId: user.id },
         orderBy: { createdAt: "desc" },
+        take: RECEIPTS_LIMIT,
         include: {
           venue: {
             select: { id: true, slug: true, name: true },
@@ -136,8 +127,9 @@ accountRouter.get(
           },
         },
       }),
+      // All of them: the app sums the balance per venue from this history.
       prisma.loyaltyTransaction.findMany({
-        where: { userId: authUser.id },
+        where: { userId: user.id },
         orderBy: { createdAt: "desc" },
         include: {
           venue: {
@@ -146,10 +138,6 @@ accountRouter.get(
         },
       }),
     ]);
-
-    if (!user) {
-      throw new HttpError(404, "USER_NOT_FOUND", "User not found");
-    }
 
     const receipts = confirmations
       .map((confirmation) => {
@@ -173,7 +161,6 @@ accountRouter.get(
       })
       .filter((entry) => entry.itemCount > 0 || entry.amountCzk > 0);
 
-    const loyaltySummary = summarizeLoyalty(loyaltyTransactions);
     const loyaltyHistory = loyaltyTransactions.map((txn) => {
       const availableAt = effectiveAvailableAt(txn);
       const redeemedAmountCzk = txn.redeemedAmountCzk ?? 0;
@@ -198,13 +185,11 @@ accountRouter.get(
       };
     });
 
+    // No account-wide balance: cashback is earned and spent per venue.
     res.json({
       ok: true,
-      user: serializeUser(user),
+      user: serializeAccountUser(user),
       loyalty: {
-        availableCzk: loyaltySummary.availableCzk,
-        pendingCzk: loyaltySummary.pendingCzk,
-        nextAvailableAt: loyaltySummary.nextAvailableAt,
         cashbackPercent: CASHBACK_PERCENT,
         history: loyaltyHistory,
       },
@@ -220,44 +205,31 @@ accountRouter.patch(
   asyncHandler(async (req, res) => {
     const authUser = req.user!;
     const body = req.body as z.infer<typeof UpdateProfileSchema>;
-    const name = body.name.trim();
     const phone = normalizePhone(body.phone ?? "") || null;
-
-    if (!name) {
-      throw new HttpError(400, "NAME_REQUIRED", "Name is required");
-    }
 
     if (body.email !== undefined && normalizeEmail(body.email) !== normalizeEmail(authUser.email)) {
       throw new HttpError(400, "EMAIL_CHANGE_NOT_ALLOWED", "Email cannot be changed");
     }
 
-    // Only a real number can clash — many guests legitimately have none.
-    const phoneOwner = phone ? await prisma.user.findUnique({ where: { phone } }) : null;
-    if (phoneOwner && phoneOwner.id !== authUser.id) {
-      throw new HttpError(409, "PHONE_IN_USE", "Phone is already used by another account");
+    let updatedUser;
+    try {
+      updatedUser = await prisma.user.update({
+        where: { id: authUser.id },
+        data: { name: body.name, phone },
+        select: { ...publicUserSelect, createdAt: true },
+      });
+    } catch (error) {
+      // The phone is the only unique field written here. Many guests have
+      // none (null never clashes); a real number may belong to another account.
+      if (isUniqueViolation(error)) {
+        throw new HttpError(409, "PHONE_IN_USE", "Phone is already used by another account");
+      }
+      throw error;
     }
-
-    const updatedUser = await prisma.user.update({
-      where: { id: authUser.id },
-      data: {
-        name,
-        phone,
-      },
-      select: {
-        id: true,
-        name: true,
-        phone: true,
-        email: true,
-        cardNumber: true,
-        role: true,
-        privacyAcceptedAt: true,
-        createdAt: true,
-      },
-    });
 
     res.json({
       ok: true,
-      user: serializeUser(updatedUser),
+      user: serializeAccountUser(updatedUser),
     });
   })
 );
@@ -265,6 +237,7 @@ accountRouter.patch(
 accountRouter.post(
   "/change-password",
   userAuth,
+  passwordChangeByAccount,
   validate(ChangePasswordSchema),
   asyncHandler(async (req, res) => {
     const authUser = req.user!;
@@ -277,17 +250,20 @@ accountRouter.post(
         throw new HttpError(400, "CURRENT_PASSWORD_REQUIRED", "Current password is required");
       }
 
-      const ok = await bcrypt.compare(currentPassword, authUser.passwordHash);
+      const ok = await passwordMatches(currentPassword, authUser.passwordHash);
       if (!ok) {
         throw new HttpError(400, "PASSWORD_INVALID", "Current password is invalid");
       }
     }
 
     const passwordHash = await bcrypt.hash(newPassword, 10);
-    await prisma.user.update({
+    // Every other device is signed out; this one keeps going with a fresh cookie.
+    const updated = await prisma.user.update({
       where: { id: authUser.id },
-      data: { passwordHash },
+      data: { passwordHash, sessionVersion: { increment: 1 } },
+      select: { id: true, sessionVersion: true },
     });
+    issueUserCookie(res, updated);
 
     res.json({ ok: true });
   })
