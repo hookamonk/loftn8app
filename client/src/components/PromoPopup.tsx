@@ -9,6 +9,8 @@ import { useSession } from "@/providers/session";
 
 // setTimeout can't wait longer than this (~24.8 days); a later end is checked on the next visit.
 const MAX_TIMER_MS = 2 ** 31 - 1;
+// The poster fades in and out (no flash over the menu).
+const FADE_MS = 300;
 
 /**
  * The promo poster over the menu. Shown once per visit: closed (✕ or a tap
@@ -27,6 +29,9 @@ export function PromoPopup() {
   );
   const [over, setOver] = useState(() => !PROMO || Date.now() >= Date.parse(PROMO.until));
   const [loaded, setLoaded] = useState(false);
+  // The visit it has faded in for (a new visit fades in again; null while closing).
+  const [shownFor, setShownFor] = useState<string | null>(null);
+  const closingRef = useRef(false);
   const closeRef = useRef<HTMLButtonElement | null>(null);
 
   const due =
@@ -37,6 +42,8 @@ export function PromoPopup() {
     PROMO.venues.includes(visit.venueSlug) &&
     closedVisit !== visit.id;
   const open = due && loaded;
+  const visitId = visit?.id ?? null;
+  const shown = open && visitId !== null && shownFor === visitId;
 
   // The end time comes while the menu is open: the poster goes away.
   useEffect(() => {
@@ -47,13 +54,18 @@ export function PromoPopup() {
     return () => window.clearTimeout(timer);
   }, [over]);
 
-  // Load the picture first: no empty frame, and nothing at all if it fails.
+  // Load and decode the picture first: no empty frame, no picture popping in
+  // after the dark backdrop, and nothing at all if it fails to load.
   useEffect(() => {
     if (!due || loaded || !PROMO) return;
     let alive = true;
     const picture = new Image();
     picture.onload = () => {
-      if (alive) setLoaded(true);
+      const ready = () => {
+        if (alive) setLoaded(true);
+      };
+      if (typeof picture.decode === "function") picture.decode().then(ready, ready);
+      else ready();
     };
     picture.src = PROMO.image;
     return () => {
@@ -61,6 +73,19 @@ export function PromoPopup() {
       picture.onload = null;
     };
   }, [due, loaded]);
+
+  // Fade in once it is on the screen (two frames: the start state is painted first).
+  useEffect(() => {
+    if (!open || !visitId) return;
+    let second = 0;
+    const first = window.requestAnimationFrame(() => {
+      second = window.requestAnimationFrame(() => setShownFor(visitId));
+    });
+    return () => {
+      window.cancelAnimationFrame(first);
+      window.cancelAnimationFrame(second);
+    };
+  }, [open, visitId]);
 
   // The menu underneath doesn't scroll while the poster is up.
   useEffect(() => {
@@ -77,10 +102,18 @@ export function PromoPopup() {
     };
   }, [open]);
 
+  // Fade out, then gone for this visit (remembered at once: a reload during
+  // the fade doesn't bring it back).
   const close = useCallback(() => {
-    if (!visit) return;
-    storage.set(closedKey, visit.id);
-    setClosedVisit(visit.id);
+    if (!visit || closingRef.current) return;
+    closingRef.current = true;
+    const visitId = visit.id;
+    storage.set(closedKey, visitId);
+    setShownFor(null);
+    window.setTimeout(() => {
+      closingRef.current = false;
+      setClosedVisit(visitId);
+    }, FADE_MS);
   }, [closedKey, visit]);
 
   useEscapeToClose(open, close);
@@ -89,10 +122,13 @@ export function PromoPopup() {
 
   return (
     <div
-      className="fixed inset-0 z-[100] flex touch-none items-center justify-center overscroll-contain bg-black/75 px-4"
+      className={`fixed inset-0 z-[100] flex touch-none items-center justify-center overscroll-contain bg-black/75 px-4 transition-opacity ease-out motion-reduce:transition-none ${
+        shown ? "opacity-100" : "opacity-0"
+      }`}
       style={{
         paddingTop: "calc(env(safe-area-inset-top) + 56px)",
         paddingBottom: "calc(env(safe-area-inset-bottom) + 24px)",
+        transitionDuration: `${FADE_MS}ms`,
       }}
       role="dialog"
       aria-modal="true"
@@ -100,7 +136,13 @@ export function PromoPopup() {
       onClick={close}
       data-promo={PROMO.id}
     >
-      <div className="relative inline-block" onClick={(event) => event.stopPropagation()}>
+      <div
+        className={`relative inline-block transition-transform ease-out motion-reduce:transition-none ${
+          shown ? "scale-100" : "scale-[0.96]"
+        }`}
+        style={{ transitionDuration: `${FADE_MS + 100}ms` }}
+        onClick={(event) => event.stopPropagation()}
+      >
         <img
           src={PROMO.image}
           alt={PROMO.alt}
@@ -116,9 +158,11 @@ export function PromoPopup() {
           type="button"
           aria-label={isCz ? "Zavřít" : "Close"}
           onClick={close}
-          className="absolute -top-12 right-0 grid h-10 w-10 place-items-center rounded-full bg-white/95 text-[20px] font-semibold leading-none text-black shadow-[0_4px_16px_rgba(0,0,0,0.4)] outline-none transition active:scale-95"
+          className="absolute -top-12 right-0 grid h-10 w-10 place-items-center text-white outline-none transition-opacity active:opacity-60"
         >
-          ✕
+          <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true">
+            <path d="M3 3L19 19M19 3L3 19" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />
+          </svg>
         </button>
       </div>
     </div>
