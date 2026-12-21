@@ -19,11 +19,16 @@ import type { MenuCategory, MenuItem, MenuResponse, MenuSection } from "@/types"
  * IN PLACE (over the current tab) instead of navigating away, so the waiter
  * never loses the queue they came from and never has to find their way back.
  *
- * Built for speed: the first category is open right away, the others are one
- * tap away in the row above; dishes are compact tiles two per row, one tap on
- * a tile adds it (a «−» appears on it) and opens its comment field right in the
- * tile (for a hookah: flavour and strength). The order sits in one line at the
- * bottom — tap it for the list.
+ * Built for speed: a section opens on all its categories at once, as tiles two
+ * per row (no strip to scroll sideways); tap one for its dishes, «‹ Категории»
+ * goes back. A small section (hookahs) shows its dishes right away, under their
+ * category names. Dishes are compact tiles two per row, one tap on a tile adds
+ * it (a «−» appears on it) and opens its comment field right in the tile (for a
+ * hookah: flavour and strength). The order sits in one line at the bottom — tap
+ * it for the list.
+ *
+ * An EXTRA (1 Kč, punched as many times as it costs) takes its quantity typed
+ * in, right in the tile: «150» instead of 150 taps.
  *
  * Search finds a dish in every section by its English, Czech or Russian name
  * (lib/menuSearch). Enter adds the first hit and clears the field, the keyboard
@@ -72,6 +77,27 @@ type Picking = {
 
 const dishKey = (menuItemId: number) => `d${menuItemId}`;
 
+const newLine = (item: MenuItem, qty: number): DraftItem => ({
+  key: dishKey(item.id),
+  menuItemId: item.id,
+  name: item.name,
+  portion: portionOf(item.description),
+  priceCzk: item.priceCzk,
+  qty,
+  comment: "",
+});
+
+/**
+ * An EXTRA BAR / EXTRA KITCHEN: 1 Kč a piece, «20 punched = 20 Kč». Its
+ * quantity is typed, and it counts as one position however many pieces
+ * (the same rule as the «🍽 N» badge on the server).
+ */
+const typedQty = (dish: { priceCzk: number }) => dish.priceCzk <= 1;
+
+// A section with at most this many dishes shows them right away (hookahs),
+// a bigger one opens on its categories.
+const DIRECT_MAX_ITEMS = 12;
+
 const SECTION_LABEL: Record<MenuSection, string> = {
   DISHES: "Еда",
   DRINKS: "Напитки",
@@ -85,28 +111,77 @@ function splitCatName(name: string) {
   return { group: (group ?? "").trim(), sub: (sub ?? "").trim() || null };
 }
 
-function Pill({
-  active,
-  children,
-  onClick,
-}: {
-  active?: boolean;
-  children: React.ReactNode;
-  onClick: () => void;
-}) {
+/** A category as a tile: its group small on top («SPIRITS»), its name below. */
+function CategoryTile({ category, count, onOpen }: { category: MenuCategory; count: number; onOpen: () => void }) {
+  const { group, sub } = splitCatName(category.name);
   return (
     <button
       type="button"
-      onClick={onClick}
+      onClick={onOpen}
       className={[
-        "whitespace-nowrap rounded-full border px-3 py-2 text-xs font-semibold transition",
-        active
-          ? "border-white/10 bg-white text-black"
-          : "border-white/10 bg-white/5 text-white/80 hover:bg-white/10",
+        "relative flex h-14 flex-col justify-center rounded-lg border pl-2.5 pr-8 text-left transition active:bg-white/[0.08]",
+        count > 0 ? "border-emerald-400/50 bg-emerald-500/[0.13]" : "border-white/10 bg-white/[0.045]",
       ].join(" ")}
     >
-      {children}
+      {sub ? (
+        <span className="truncate text-[8.5px] font-semibold uppercase leading-[11px] tracking-wide text-white/35">{group}</span>
+      ) : null}
+      <span className="line-clamp-2 text-[13px] font-bold leading-[15px] text-white">{sub ?? group}</span>
+      {/* What of it is already in the order, else an arrow. */}
+      {count > 0 ? (
+        <span className="absolute right-2 top-1/2 min-w-[18px] -translate-y-1/2 rounded bg-emerald-300 px-1 text-center text-[11px] font-bold leading-4 tabular-nums text-black">
+          {count}
+        </span>
+      ) : (
+        <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[18px] leading-none text-white/25">›</span>
+      )}
     </button>
+  );
+}
+
+/**
+ * The quantity, typed (an EXTRA): the number pad comes up on tap. On tap the
+ * field starts empty with the current number pale behind it (iPhone does not
+ * reliably select the old one, and «75» typed after «150» must not stay 150);
+ * each digit counts at once. Left without a digit, the number stays as it was;
+ * «0» takes the line off.
+ */
+function QtyField({ qty, name, onCommit, className }: { qty: number; name: string; onCommit: (qty: number) => void; className: string }) {
+  // null: not being edited (shows the quantity); a string: what is typed now.
+  const [text, setText] = useState<string | null>(null);
+  // The quantity when the field was tapped: pale behind the typing, and what
+  // it goes back to when the digits are erased again.
+  const [before, setBefore] = useState(qty);
+  const pale = text === null ? qty : before;
+  return (
+    <input
+      aria-label={`Количество: ${name}`}
+      className={className}
+      inputMode="numeric"
+      pattern="[0-9]*"
+      autoComplete="off"
+      enterKeyHint="done"
+      placeholder={pale > 0 ? String(pale) : "кол-во"}
+      value={text ?? (qty > 0 ? String(qty) : "")}
+      onFocus={() => {
+        setBefore(qty);
+        setText("");
+      }}
+      onChange={(e) => {
+        const digits = e.target.value.replace(/\D/g, "").slice(0, String(MAX_LINE_QTY).length);
+        setText(digits);
+        const next = Math.min(MAX_LINE_QTY, Number(digits));
+        if (next > 0) onCommit(next);
+      }}
+      onBlur={() => {
+        if (text && Number(text) === 0) onCommit(0);
+        else if (text === "" && qty !== before) onCommit(before);
+        setText(null);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") e.currentTarget.blur();
+      }}
+    />
   );
 }
 
@@ -129,6 +204,7 @@ function ItemTile({
   onComment,
   onAdd,
   onMinus,
+  onSetQty,
   full = false,
 }: {
   item: MenuItem;
@@ -144,10 +220,33 @@ function ItemTile({
   onComment?: (comment: string) => void;
   onAdd: () => void;
   onMinus: () => void;
+  /** An EXTRA: the quantity is typed in a field that is always on the tile. */
+  onSetQty?: (qty: number) => void;
   /** The line is at the most the server takes: «+» is off. */
   full?: boolean;
 }) {
   const portion = portionOf(item.description);
+  const minusButton = (
+    <button
+      type="button"
+      aria-label={`Убрать: ${item.name}`}
+      onClick={onMinus}
+      className="grid h-6 w-7 place-items-center text-[15px] leading-none text-white active:bg-white/20"
+    >
+      −
+    </button>
+  );
+  const plusButton = (
+    <button
+      type="button"
+      aria-label={`Ещё: ${item.name}`}
+      onClick={onAdd}
+      disabled={full}
+      className="grid h-6 w-7 place-items-center text-[15px] leading-none text-white active:bg-white/20 disabled:opacity-40"
+    >
+      +
+    </button>
+  );
   return (
     <div
       className={[
@@ -182,26 +281,29 @@ function ItemTile({
           {priceCzk ?? item.priceCzk} Kč
           {portion ? <span className="text-white/35"> · {portion}</span> : null}
         </div>
-        {qty > 0 ? (
+        {onSetQty ? (
+          // An EXTRA: the field is there from the start — a tap on it brings up
+          // the number pad (a field that appears later would not, on iPhone).
+          <div
+            className={[
+              "relative flex h-6 shrink-0 items-center overflow-hidden rounded-md border bg-black/55",
+              qty > 0 ? "border-emerald-400/50" : "border-white/20",
+            ].join(" ")}
+          >
+            {qty > 0 ? minusButton : null}
+            <QtyField
+              qty={qty}
+              name={item.name}
+              onCommit={onSetQty}
+              className="h-6 w-12 bg-transparent text-center text-[12px] font-bold tabular-nums text-emerald-300 outline-none placeholder:font-medium placeholder:text-white/40"
+            />
+            {qty > 0 ? plusButton : null}
+          </div>
+        ) : qty > 0 ? (
           <div className="relative flex h-6 shrink-0 items-center overflow-hidden rounded-md border border-emerald-400/50 bg-black/55">
-            <button
-              type="button"
-              aria-label={`Убрать: ${item.name}`}
-              onClick={onMinus}
-              className="grid h-6 w-7 place-items-center text-[15px] leading-none text-white active:bg-white/20"
-            >
-              −
-            </button>
+            {minusButton}
             <span className="min-w-[16px] text-center text-[12px] font-bold tabular-nums text-emerald-300">{qty}</span>
-            <button
-              type="button"
-              aria-label={`Ещё: ${item.name}`}
-              onClick={onAdd}
-              disabled={full}
-              className="grid h-6 w-7 place-items-center text-[15px] leading-none text-white active:bg-white/20 disabled:opacity-40"
-            >
-              +
-            </button>
+            {plusButton}
           </div>
         ) : null}
       </div>
@@ -223,13 +325,35 @@ function ItemTile({
   );
 }
 
-function SmallQty({ qty, onMinus, onPlus }: { qty: number; onMinus: () => void; onPlus: () => void }) {
+function SmallQty({
+  qty,
+  name,
+  onMinus,
+  onPlus,
+  onSetQty,
+}: {
+  qty: number;
+  name: string;
+  onMinus: () => void;
+  onPlus: () => void;
+  /** An EXTRA: the number can be typed. */
+  onSetQty?: (qty: number) => void;
+}) {
   return (
     <div className="flex h-8 shrink-0 items-center rounded-lg border border-white/10 bg-black/30">
       <button type="button" aria-label="Убрать" onClick={onMinus} className="grid h-8 w-8 place-items-center text-base text-white active:bg-white/10">
         −
       </button>
-      <span className="w-6 text-center text-[13px] font-semibold text-white">{qty}</span>
+      {onSetQty ? (
+        <QtyField
+          qty={qty}
+          name={name}
+          onCommit={onSetQty}
+          className="h-8 w-12 bg-transparent text-center text-[13px] font-semibold tabular-nums text-white outline-none placeholder:text-white/40"
+        />
+      ) : (
+        <span className="w-6 text-center text-[13px] font-semibold text-white">{qty}</span>
+      )}
       <button
         type="button"
         aria-label="Добавить"
@@ -365,18 +489,17 @@ export function OrderComposer({
   }, [sections, section]);
 
   const sectionCats = useMemo(() => categories.filter((c) => c.section === section), [categories, section]);
+  // A small section (or one with a single category) shows its dishes right
+  // away; a big one opens on its categories (catId null), one opens on a tap.
+  const direct =
+    sectionCats.length <= 1 || sectionCats.reduce((sum, c) => sum + c.items.length, 0) <= DIRECT_MAX_ITEMS;
 
-  // The first category of the section is open right away.
+  // The open category went away (menu refreshed, other section): back to the categories.
   useEffect(() => {
-    if (!sectionCats.length) {
-      setCatId(null);
-      return;
-    }
-    if (catId && sectionCats.some((c) => c.id === catId)) return;
-    setCatId(sectionCats[0].id);
+    if (catId !== null && !sectionCats.some((c) => c.id === catId)) setCatId(null);
   }, [sectionCats, catId]);
 
-  const activeCat = sectionCats.find((c) => c.id === catId) ?? sectionCats[0] ?? null;
+  const activeCat = direct ? null : (sectionCats.find((c) => c.id === catId) ?? null);
 
   const searchIndex = useMemo(
     () =>
@@ -408,7 +531,14 @@ export function OrderComposer({
     return map;
   }, [items]);
   const lineByKey = useMemo(() => new Map(items.map((line) => [line.key, line])), [items]);
-  const totalQty = items.reduce((sum, i) => sum + i.qty, 0);
+  // Positions: an EXTRA is one, however many pieces.
+  const totalQty = items.reduce((sum, i) => sum + (typedQty(i) ? 1 : i.qty), 0);
+  // The green number on a category tile: what of it is in the order.
+  const countInCategory = (category: MenuCategory) =>
+    category.items.reduce((sum, item) => {
+      const qty = qtyById.get(item.id) ?? 0;
+      return sum + (typedQty(item) ? Math.min(qty, 1) : qty);
+    }, 0);
   // The category every dish sits in: a set's sushi come from its own category.
   const categoryOfItem = useMemo(() => {
     const map = new Map<number, MenuCategory>();
@@ -468,21 +598,29 @@ export function OrderComposer({
         next[index] = { ...next[index], qty: Math.min(MAX_LINE_QTY, next[index].qty + count) };
         return next;
       }
-      return [
-        ...current,
-        {
-          key,
-          menuItemId: item.id,
-          name: item.name,
-          portion: portionOf(item.description),
-          priceCzk: item.priceCzk,
-          qty: count,
-          comment: "",
-        },
-      ];
+      return [...current, newLine(item, Math.min(MAX_LINE_QTY, count))];
     });
     return false;
   };
+
+  /** An EXTRA: the quantity typed on its tile (0 takes it off). */
+  const setTypedQty = (item: MenuItem, qty: number) => {
+    const key = dishKey(item.id);
+    change((current) => {
+      if (qty <= 0) return current.filter((entry) => entry.key !== key);
+      const index = current.findIndex((entry) => entry.key === key);
+      if (index < 0) return [...current, newLine(item, qty)];
+      const next = [...current];
+      next[index] = { ...next[index], qty };
+      return next;
+    });
+  };
+
+  /** The quantity typed in the order list (0 takes the line off). */
+  const setLineQty = (key: string, qty: number) =>
+    change((current) =>
+      qty <= 0 ? current.filter((i) => i.key !== key) : current.map((i) => (i.key === key ? { ...i, qty } : i))
+    );
 
   /** Enter in the search: the first hit (× the number typed before it), then a clean field. */
   const addFirstHit = (input: HTMLInputElement) => {
@@ -648,8 +786,20 @@ export function OrderComposer({
         onComment={isSet ? undefined : (text) => setLineComment(key, text)}
         onAdd={() => add(item)}
         onMinus={() => minusTile(item)}
+        onSetQty={!isSet && typedQty(item) ? (qty) => setTypedQty(item, qty) : undefined}
         full={(lineByKey.get(key)?.qty ?? 0) >= MAX_LINE_QTY}
       />
+    );
+  };
+  const catName = (category: MenuCategory) => {
+    const { group, sub } = splitCatName(category.name);
+    return sub ? (
+      <>
+        <span className="text-white/40">{group} · </span>
+        {sub}
+      </>
+    ) : (
+      group
     );
   };
 
@@ -774,16 +924,17 @@ export function OrderComposer({
             </div>
           ) : null}
 
-          {!searching && sectionCats.length > 1 ? (
-            <div className="flex gap-2 overflow-x-auto pb-0.5 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-              {sectionCats.map((c) => {
-                const { group, sub } = splitCatName(c.name);
-                return (
-                  <Pill key={c.id} active={activeCat?.id === c.id} onClick={() => setCatId(c.id)}>
-                    {sub ?? group}
-                  </Pill>
-                );
-              })}
+          {!searching && activeCat ? (
+            // Inside a category: back to all of them in one tap.
+            <div className="flex h-8 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setCatId(null)}
+                className="h-8 shrink-0 rounded-lg border border-white/10 bg-white/5 pl-2 pr-3 text-[12px] font-semibold text-white/85 active:bg-white/10"
+              >
+                ‹ Категории
+              </button>
+              <div className="min-w-0 truncate text-[13px] font-semibold text-white">{catName(activeCat)}</div>
             </div>
           ) : null}
         </div>
@@ -813,7 +964,26 @@ export function OrderComposer({
           ) : activeCat ? (
             // The dishes of the category, two per row.
             <div className="grid grid-cols-2 gap-1">{activeCat.items.map((i) => tile(i))}</div>
-          ) : null}
+          ) : direct ? (
+            // A small section: every dish right away, under its category's name.
+            <div className="space-y-2">
+              {sectionCats.map((c) => (
+                <div key={c.id}>
+                  <div className="mb-1 truncate px-0.5 text-[9.5px] font-semibold uppercase tracking-wide text-white/40">
+                    {c.name}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">{c.items.map((i) => tile(i))}</div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            // All the categories of the section at once, two per row.
+            <div className="grid grid-cols-2 gap-1.5">
+              {sectionCats.map((c) => (
+                <CategoryTile key={c.id} category={c} count={countInCategory(c)} onOpen={() => setCatId(c.id)} />
+              ))}
+            </div>
+          )}
 
           {!loading && searching && searchResults.length === 0 ? (
             <div className="rounded-xl border border-white/10 bg-white/[0.04] p-3 text-[13px] text-white/60">
@@ -900,7 +1070,13 @@ export function OrderComposer({
                         </button>
                       </div>
                     ) : (
-                      <SmallQty qty={line.qty} onMinus={() => minusLine(line.key)} onPlus={() => plusLine(line.key)} />
+                      <SmallQty
+                        qty={line.qty}
+                        name={line.name}
+                        onMinus={() => minusLine(line.key)}
+                        onPlus={() => plusLine(line.key)}
+                        onSetQty={typedQty(line) ? (qty) => setLineQty(line.key, qty) : undefined}
+                      />
                     )}
                   </div>
                   {line.picks ? (
