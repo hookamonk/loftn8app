@@ -398,7 +398,8 @@ export function StaffShell({ children }: { children: React.ReactNode }) {
           </button>
         ) : null}
 
-        {!isAdmin && noShift ? (
+        {/* On «Смена» itself the manager has «Открыть смену» right below: no banner there. */}
+        {!isAdmin && noShift && !(isManager && pathname === "/staff/summary") ? (
           <div className="mt-3 rounded-2xl border border-amber-400/30 bg-amber-400/10 p-3 text-sm text-amber-100">
             <span className="font-semibold">Смена не открыта.</span>{" "}
             {isManager ? "Откройте её в разделе «Смена»." : "Дождитесь, пока менеджер откроет смену."}

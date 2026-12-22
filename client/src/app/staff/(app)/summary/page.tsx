@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -19,6 +19,7 @@ import { useStaffSession } from "@/providers/staffSession";
 import { useToast } from "@/providers/toast";
 import { NotificationSetup } from "@/components/staff/NotificationSetup";
 import { roleLabel } from "@/lib/staffRoles";
+import { floorHome } from "@/lib/staffStart";
 import { clock, money } from "@/lib/shiftReportFormat";
 import { ShiftReportList } from "@/components/staff/ShiftReportList";
 
@@ -65,6 +66,19 @@ export default function StaffShiftPage() {
   // The shell joins the open shift by itself (StaffShell): «В смене» shows it
   // right away instead of at the next poll.
   useEffect(() => subscribeStaffLiveSync(() => void tick()), [tick]);
+
+  // The floor waits here while no shift is open (the app opens here then).
+  // Once it opens — this manager's «Открыть смену», or from another phone —
+  // on to «Столы». Someone who comes here during an open shift stays.
+  const home = floorHome(staff?.role);
+  const sawNoShift = useRef(false);
+  useEffect(() => {
+    if (shift === null) sawNoShift.current = true;
+    else if (shift && sawNoShift.current && home) {
+      sawNoShift.current = false;
+      router.replace(home);
+    }
+  }, [shift, home, router]);
 
   // The manager's shift reports (the open shift on top, live).
   const loadReports = useCallback(async () => {

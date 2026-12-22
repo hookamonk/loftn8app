@@ -3,7 +3,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { getStaffMe, staffLogin, type ApiResult } from "@/lib/staffApi";
-import { homeForRole } from "@/lib/staffRoles";
+import { startPathFor } from "@/lib/staffStart";
 import { useStaffSession } from "@/providers/staffSession";
 import { ensureBackendWarm } from "@/lib/backendWarmup";
 import { setStaffVenueSlug } from "@/lib/venue";
@@ -51,7 +51,10 @@ function LoginForm() {
       if (!active || !r.ok) return;
       if (r.data.staff.venueSlug) setStaffVenueSlug(r.data.staff.venueSlug);
       setStaff(r.data.staff);
-      router.replace(homeForRole(r.data.staff.role));
+      const role = r.data.staff.role;
+      void startPathFor(role).then((path) => {
+        if (active) router.replace(path);
+      });
     });
     return () => {
       active = false;
@@ -70,9 +73,9 @@ function LoginForm() {
 
     setLoading(true);
     const r = await staffLogin(username.trim(), password);
-    setLoading(false);
 
     if (!r.ok) {
+      setLoading(false);
       setErr(loginErrorText(r));
       return;
     }
@@ -86,7 +89,8 @@ function LoginForm() {
     // counts as a user gesture, so iOS would refuse the permission dialog.
     // StaffGuard re-binds an existing subscription on every launch, and the
     // «Уведомления» row on «Смена» asks from a real tap.
-    router.replace(homeForRole(staff.role));
+    // No shift open yet: the floor lands on «Смена», to open it (staffStart).
+    router.replace(await startPathFor(staff.role));
   };
 
   return (
